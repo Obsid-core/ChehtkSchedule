@@ -1,0 +1,40 @@
+plugins {
+    id 'com.android.application' version '8.13.0'
+}
+
+// Override the repository slug when building from a fork with its own releases.
+def updateRepository = providers.gradleProperty('updateRepository')
+        .orElse('Obsid-core/ChehtkSchedule').get().trim()
+if (!updateRepository.isEmpty() && (!(updateRepository ==~ /[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\/[A-Za-z0-9._-]+/)
+        || updateRepository.endsWith('/.') || updateRepository.endsWith('/..')
+        || updateRepository.toLowerCase(java.util.Locale.ROOT).endsWith('.git'))) {
+    throw new GradleException('updateRepository must be a GitHub repository slug in OWNER/REPOSITORY format.')
+}
+
+android {
+    namespace 'ru.chehtk.schedule'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'ru.chehtk.schedule'
+        minSdk 26
+        targetSdk 35
+        versionCode 2
+        versionName '1.1.0'
+        buildConfigField 'String', 'UPDATE_REPOSITORY', '"' + updateRepository + '"'
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'com.tom-roush:pdfbox-android:2.0.27.0'
+    implementation 'cz.adaptech.tesseract4android:tesseract4android:4.9.0'
+}

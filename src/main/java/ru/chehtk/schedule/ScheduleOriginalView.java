@@ -1,0 +1,340 @@
+package ru.chehtk.schedule;
+
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.pdf.PdfRenderer;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.view.GestureDetector;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.OverScroller;
+import android.widget.TextView;
+
+import java.io.File;
+import java.io.IOException;
+import java.util.concurrent.ExecutorService;
+
+final class ScheduleOriginalView extends LinearLayout {
+    private final File file;
+    private final boolean pdf;
+    private final ExecutorService worker;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ZoomPage preview;
+    private final TextView message;
+    private final TextView pageNumber;
+    private final LinearLayout pages;
+    private final TextView previous;
+    private final TextView next;
+    private int page;
+    private boolean closed;
+    private Bundle initialViewport;
+
+    ScheduleOriginalView(ScheduleUi ui, File file, boolean pdf, ExecutorService worker,
+                         int initialPage, Bundle initialViewport) {
+        super(ui.context);
+        this.file = file;
+        this.pdf = pdf;
+        this.worker = worker;
+        this.initialViewport = initialViewport;
+        setOrientation(VERTICAL);
+        FrameLayout surface = new FrameLayout(ui.context);
+        surface.setBackground(ui.rounded(ui.soft, 23, ui.stroke));
+        surface.setClipToOutline(true);
+        addView(surface, new LayoutParams(-1, 0, 1));
+        preview = new ZoomPage(ui);
+        surface.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+        message = ui.text("", 15, ui.muted, false);
+        message.setGravity(Gravity.CENTER);
+        message.setPadding(ui.dp(24), ui.dp(24), ui.dp(24), ui.dp(24));
+        surface.addView(message, new FrameLayout.LayoutParams(-1, -1));
+
+        pages = new LinearLayout(ui.context);
+        pages.setGravity(Gravity.CENTER_VERTICAL);
+        LayoutParams pageParams = new LayoutParams(-1, -2);
+        pageParams.topMargin = ui.dp(10);
+        addView(pages, pageParams);
+        previous = ui.button("‹", false, () -> render(page - 1));
+        previous.setContentDescription("Предыдущая страница");
+        pages.addView(previous, new LayoutParams(ui.dp(54), -2));
+        pageNumber = ui.text("", 14, ui.muted, true);
+        pageNumber.setGravity(Gravity.CENTER);
+        pages.addView(pageNumber, new LayoutParams(0, -2, 1));
+        next = ui.button("›", false, () -> render(page + 1));
+        next.setContentDescription("Следующая страница");
+        pages.addView(next, new LayoutParams(ui.dp(54), -2));
+        pages.setVisibility(GONE);
+        render(initialPage);
+    }
+
+    int currentPage() {
+        return page;
+    }
+
+    Bundle viewport() {
+        Bundle current = preview.viewport();
+        return current == null ? initialViewport : current;
+    }
+
+    void close() {
+        closed = true;
+        preview.setPage(null, null);
+    }
+
+    private void render(int requestedPage) {
+        page = requestedPage;
+        message.setText("Открываем оригинал…");
+        message.setVisibility(VISIBLE);
+        pages.setVisibility(GONE);
+        preview.setPage(null, null);
+        worker.execute(() -> {
+            Rendered result;
+            try {
+                result = pdf ? renderPdf(file, requestedPage) : new Rendered(decodeImage(file), 0, 1);
+            } catch (IOException | RuntimeException exception) {
+                result = null;
+            }
+            Rendered ready = result;
+            main.post(() -> showPage(ready));
+        });
+    }
+
+    private void showPage(Rendered result) {
+        if (closed) {
+            if (result != null) result.bitmap.recycle();
+            return;
+        }
+        if (result == null) {
+            message.setText("Не удалось открыть оригинал. Обновите расписание и попробуйте ещё раз.");
+            return;
+        }
+        page = result.index;
+        message.setVisibility(GONE);
+        preview.setPage(result.bitmap, initialViewport);
+        initialViewport = null;
+        if (result.count > 1) {
+            pages.setVisibility(VISIBLE);
+            pageNumber.setText((page + 1) + " из " + result.count);
+            previous.setEnabled(page > 0);
+            previous.setAlpha(page > 0 ? 1f : .45f);
+            next.setEnabled(page + 1 < result.count);
+            next.setAlpha(page + 1 < result.count ? 1f : .45f);
+        }
+    }
+
+    private static Bitmap decodeImage(File file) throws IOException {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getPath(), options);
+        options.inSampleSize = 1;
+        while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 3200) {
+            options.inSampleSize *= 2;
+        }
+        options.inJustDecodeBounds = false;
+        Bitmap bitmap = BitmapFactory.decodeFile(file.getPath(), options);
+        if (bitmap == null) throw new IOException("Image is unreadable");
+        return bitmap;
+    }
+
+    private static Rendered renderPdf(File file, int requestedPage) throws IOException {
+        ParcelFileDescriptor descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+        PdfRenderer renderer;
+        try {
+            renderer = new PdfRenderer(descriptor);
+        } catch (IOException | RuntimeException failure) {
+            descriptor.close();
+            throw failure;
+        }
+        try (PdfRenderer document = renderer) {
+            int count = document.getPageCount();
+            if (count < 1) throw new IOException("PDF has no pages");
+            int index = Math.max(0, Math.min(requestedPage, count - 1));
+            try (PdfRenderer.Page page = document.openPage(index)) {
+                float scale = 2750f / Math.max(page.getWidth(), page.getHeight());
+                Bitmap bitmap = Bitmap.createBitmap(Math.max(1, Math.round(page.getWidth() * scale)),
+                        Math.max(1, Math.round(page.getHeight() * scale)), Bitmap.Config.ARGB_8888);
+                bitmap.eraseColor(Color.WHITE);
+                Matrix matrix = new Matrix();
+                matrix.setScale(scale, scale);
+                try {
+                    page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                } catch (RuntimeException failure) {
+                    bitmap.recycle();
+                    throw failure;
+                }
+                return new Rendered(bitmap, index, count);
+            }
+        }
+    }
+
+    private static final class Rendered {
+        final Bitmap bitmap;
+        final int index;
+        final int count;
+
+        Rendered(Bitmap bitmap, int index, int count) {
+            this.bitmap = bitmap;
+            this.index = index;
+            this.count = count;
+        }
+    }
+
+    private static final class ZoomPage extends View {
+        private final ScaleGestureDetector pinch;
+        private final GestureDetector drag;
+        private final OverScroller scroller;
+        private final Paint filter = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final RectF target = new RectF();
+        private Bitmap bitmap;
+        private float fit = 1;
+        private float scale = 1;
+        private float left;
+        private float top;
+        private boolean pinching;
+        private Bundle pendingViewport;
+
+        ZoomPage(ScheduleUi ui) {
+            super(ui.context);
+            setContentDescription("Оригинал расписания. Двойное касание увеличивает изображение.");
+            setFocusable(true);
+            setOnClickListener(v -> zoomAt(scale > fit * 1.1f ? fit : fit * 2.5f,
+                    getWidth() / 2f, getHeight() / 2f));
+            scroller = new OverScroller(ui.context);
+            pinch = new ScaleGestureDetector(ui.context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                @Override public boolean onScaleBegin(ScaleGestureDetector detector) {
+                    pinching = true;
+                    return bitmap != null;
+                }
+
+                @Override public boolean onScale(ScaleGestureDetector detector) {
+                    zoomAt(scale * detector.getScaleFactor(), detector.getFocusX(), detector.getFocusY());
+                    return true;
+                }
+            });
+            pinch.setQuickScaleEnabled(false);
+            drag = new GestureDetector(ui.context, new GestureDetector.SimpleOnGestureListener() {
+                @Override public boolean onDown(MotionEvent event) {
+                    scroller.forceFinished(true);
+                    return true;
+                }
+
+                @Override public boolean onScroll(MotionEvent down, MotionEvent current, float dx, float dy) {
+                    if (bitmap != null && !pinching) {
+                        left -= dx;
+                        top -= dy;
+                        constrain();
+                        invalidate();
+                    }
+                    return true;
+                }
+
+                @Override public boolean onDoubleTap(MotionEvent tap) {
+                    zoomAt(scale > fit * 1.1f ? fit : fit * 2.5f, tap.getX(), tap.getY());
+                    return true;
+                }
+
+                @Override public boolean onFling(MotionEvent down, MotionEvent up, float vx, float vy) {
+                    if (bitmap == null || pinching) return false;
+                    int minLeft = Math.min(0, Math.round(getWidth() - bitmap.getWidth() * scale));
+                    int minTop = Math.min(0, Math.round(getHeight() - bitmap.getHeight() * scale));
+                    scroller.fling(Math.round(left), Math.round(top), (int) vx, (int) vy, minLeft, 0, minTop, 0);
+                    postInvalidateOnAnimation();
+                    return true;
+                }
+            });
+        }
+
+        void setPage(Bitmap value, Bundle viewport) {
+            scroller.forceFinished(true);
+            bitmap = value;
+            pendingViewport = viewport;
+            fitPage();
+        }
+
+        Bundle viewport() {
+            return pendingViewport == null ? viewport(getWidth(), getHeight()) : pendingViewport;
+        }
+
+        private Bundle viewport(int viewportWidth, int viewportHeight) {
+            if (bitmap == null || viewportWidth <= 0 || viewportHeight <= 0) return null;
+            Bundle state = new Bundle();
+            state.putFloat("zoom", scale / fit);
+            state.putFloat("centerX", (viewportWidth / 2f - left) / (bitmap.getWidth() * scale));
+            state.putFloat("centerY", (viewportHeight / 2f - top) / (bitmap.getHeight() * scale));
+            return state;
+        }
+
+        @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            if (pendingViewport == null) pendingViewport = viewport(oldWidth, oldHeight);
+            scroller.forceFinished(true);
+            fitPage();
+        }
+
+        private void fitPage() {
+            if (bitmap != null && getWidth() > 0 && getHeight() > 0) {
+                fit = Math.min((float) getWidth() / bitmap.getWidth(), (float) getHeight() / bitmap.getHeight());
+                Bundle state = pendingViewport;
+                pendingViewport = null;
+                float zoom = state == null ? 1f : state.getFloat("zoom", 1f);
+                float centerX = state == null ? .5f : state.getFloat("centerX", .5f);
+                float centerY = state == null ? .5f : state.getFloat("centerY", .5f);
+                scale = Math.max(fit, Math.min(fit * 8, fit * zoom));
+                left = getWidth() / 2f - centerX * bitmap.getWidth() * scale;
+                top = getHeight() / 2f - centerY * bitmap.getHeight() * scale;
+                constrain();
+            }
+            invalidate();
+        }
+
+        private void zoomAt(float value, float x, float y) {
+            if (bitmap == null) return;
+            float next = Math.max(fit, Math.min(fit * 8, value));
+            left = x - (x - left) * next / scale;
+            top = y - (y - top) * next / scale;
+            scale = next;
+            constrain();
+            invalidate();
+        }
+
+        private void constrain() {
+            float width = bitmap.getWidth() * scale;
+            float height = bitmap.getHeight() * scale;
+            left = width <= getWidth() ? (getWidth() - width) / 2f : Math.max(getWidth() - width, Math.min(0, left));
+            top = height <= getHeight() ? (getHeight() - height) / 2f : Math.max(getHeight() - height, Math.min(0, top));
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            if (bitmap == null) return false;
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) pinching = false;
+            pinch.onTouchEvent(event);
+            drag.onTouchEvent(event);
+            return true;
+        }
+
+        @Override public void computeScroll() {
+            if (bitmap != null && scroller.computeScrollOffset()) {
+                left = scroller.getCurrX();
+                top = scroller.getCurrY();
+                constrain();
+                postInvalidateOnAnimation();
+            }
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (bitmap == null) return;
+            target.set(left, top, left + bitmap.getWidth() * scale, top + bitmap.getHeight() * scale);
+            canvas.drawBitmap(bitmap, null, target, filter);
+        }
+    }
+}
