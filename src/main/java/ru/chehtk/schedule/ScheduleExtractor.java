@@ -45,6 +45,9 @@ public final class ScheduleExtractor {
     private static final String CACHED_PDF_WARNING =
             "Новое изображение не удалось прочитать. Показана таблица из сохранённого PDF.";
 
+    private static final Object OCR_ASSETS_LOCK = new Object();
+    private static final Pattern OCR_PENDING_FILE = Pattern.compile("(rus|eng)[0-9]+\\.part");
+
     private final Context context;
 
     public ScheduleExtractor(Context context) {
@@ -587,23 +590,47 @@ public final class ScheduleExtractor {
         return input.replace('\u00a0', ' ').replaceAll("\\s+", " ").trim();
     }
 
-    private void recognize(Grid grid) throws IOException {
-        File parent = new File(context.getFilesDir(), "ocr-4.1.0");
-        File directory = new File(parent, "tessdata");
-        Files.createDirectories(directory.toPath());
-        for (String language : new String[]{"rus", "eng"}) {
-            String filename = language + ".traineddata";
-            File target = new File(directory, filename);
-            if (target.isFile()) continue;
-            File pending = File.createTempFile(language, ".part", directory);
-            try (InputStream source = context.getAssets().open("tessdata/" + filename)) {
-                Files.copy(source, pending.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                Files.move(pending.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            } finally {
-                Files.deleteIfExists(pending.toPath());
+    private File ocrDirectory() {
+        return new File(context.getFilesDir(), "ocr-4.1.0/tessdata");
+    }
+
+    void clearTemporaryCache() throws IOException {
+        synchronized (OCR_ASSETS_LOCK) {
+            File directory = ocrDirectory();
+            if (!directory.exists()) return;
+            File[] files = directory.listFiles();
+            if (files == null) throw new IOException("Не удалось прочитать временные файлы распознавания");
+            for (File file : files) {
+                if (file.isFile() && OCR_PENDING_FILE.matcher(file.getName()).matches()) {
+                    Files.deleteIfExists(file.toPath());
+                }
             }
         }
+    }
 
+    private File prepareOcr() throws IOException {
+        synchronized (OCR_ASSETS_LOCK) {
+            File directory = ocrDirectory();
+            Files.createDirectories(directory.toPath());
+            for (String language : new String[]{"rus", "eng"}) {
+                String filename = language + ".traineddata";
+                File target = new File(directory, filename);
+                if (target.isFile()) continue;
+                File pending = File.createTempFile(language, ".part", directory);
+                try (InputStream source = context.getAssets().open("tessdata/" + filename)) {
+                    Files.copy(source, pending.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    Files.move(pending.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+                } finally {
+                    Files.deleteIfExists(pending.toPath());
+                }
+            }
+            return directory.getParentFile();
+        }
+    }
+
+    private void recognize(Grid grid) throws IOException {
+        File parent = prepareOcr();
         TessBaseAPI tess = new TessBaseAPI();
         try {
             if (!tess.init(parent.getAbsolutePath(), "rus")) throw new IOException("Could not load OCR data");

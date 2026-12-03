@@ -3,15 +3,26 @@ package ru.chehtk.schedule;
 import android.animation.ObjectAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
+import android.content.IntentFilter;
+import android.content.BroadcastReceiver;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.MotionEvent;
+import android.view.ViewConfiguration;
+import android.widget.EditText;
+import android.widget.ProgressBar;
+import android.widget.Switch;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -28,6 +39,8 @@ import java.io.File;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.io.IOException;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,10 +50,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.IntConsumer;
+import android.text.format.Formatter;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import static ru.chehtk.schedule.ScheduleUi.Icon;
+import static ru.chehtk.schedule.ScheduleUi.Motion;
+import static ru.chehtk.schedule.AppSettings.NumberOption;
+import static ru.chehtk.schedule.AppSettings.Toggle;
 
 public final class MainActivity extends Activity {
     private static final int SCHEDULE = 0, ARCHIVE = 1, SETTINGS = 2;
@@ -48,6 +67,7 @@ public final class MainActivity extends Activity {
     private static final ZoneId COLLEGE_ZONE = ZoneId.of("Europe/Moscow");
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("d MMMM", RUSSIAN);
     private static final DateTimeFormatter FULL_DATE = DateTimeFormatter.ofPattern("d MMMM yyyy", RUSSIAN);
+    private static final DateTimeFormatter NUMERIC_DATE = DateTimeFormatter.ofPattern("dd.MM.uuuu", RUSSIAN);
     private static final DateTimeFormatter WEEKDAY = DateTimeFormatter.ofPattern("EEEE", RUSSIAN);
     private static final DateTimeFormatter CHECKED = DateTimeFormatter.ofPattern("d MMM, HH:mm", RUSSIAN)
             .withZone(COLLEGE_ZONE);
@@ -55,19 +75,64 @@ public final class MainActivity extends Activity {
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private final ExecutorService parsing = Executors.newSingleThreadExecutor();
     private final ExecutorService viewer = Executors.newSingleThreadExecutor();
-    private final ExecutorService appUpdateWorker = Executors.newSingleThreadExecutor();
     private final Map<String, ScheduleExtractor.Result> parsed = new LinkedHashMap<>();
     private final Set<String> pendingParsing = new HashSet<>();
     private final int[] scrollPositions = new int[3];
-    private SharedPreferences prefs;
+    private static final String[] SETTINGS_PAGES = {
+            "Оформление", "Анимации и эффекты", "Расписание",
+            "Уведомления и обновления", "Хранилище", "О приложении"
+    };
+    private static final int NAV_CLEARANCE_DP = 88;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final List<LessonCard> lessonCards = new ArrayList<>();
+    private final Set<String> knownGroups = new TreeSet<>();
+    private AppSettings settings;
+    private ConnectivityManager connectivity;
+    private boolean watchingNetwork;
+    private String networkProblem;
+    private boolean visible;
+    private int settingsPage = -1;
+    private int settingsPageScroll;
+    private long archiveSize;
+    private String storageMessage;
+    private boolean changingStorage;
+    private String refreshDetail;
+    private TextView refreshDetailView;
+    private TextView dayStatus;
+    private TextView countdown;
+    private LocalDate cardDate;
+    private ZoneId cardZone;
+    private LocalDate lastCollegeDate;
+    private List<LessonTimeline.Entry> timeline = Collections.emptyList();
+    private final Runnable clockTick = new Runnable() {
+        @Override public void run() {
+            if (!visible) return;
+            updateClock();
+            main.postDelayed(this, 1000 - System.currentTimeMillis() % 1000);
+        }
+    };
+    private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
+        @Override public void onAvailable(Network network) { main.post(MainActivity.this::updateNetwork); }
+        @Override public void onLost(Network network) { main.post(MainActivity.this::updateNetwork); }
+        @Override public void onCapabilitiesChanged(Network network, android.net.NetworkCapabilities capabilities) {
+            main.post(MainActivity.this::updateNetwork);
+        }
+    };
+    private final BroadcastReceiver archiveChanges = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (!loadingCache && !refreshing && !changingStorage) reloadArchive();
+        }
+    };
+    private final BroadcastReceiver clockChanges = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) { updateClock(); }
+    };
     private ScheduleRepository repository;
     private ScheduleExtractor extractor;
     private List<ScheduleRepository.Day> days = Collections.emptyList();
     private LocalDate selectedDay;
     private boolean pickedDate;
     private String selectedGroup;
-    private int mode;
-    private int palette;
     private int tab;
     private boolean refreshing;
     private boolean loadingCache = true;
@@ -86,20 +151,28 @@ public final class MainActivity extends Activity {
     private ScheduleOriginalView original;
     private Icon refreshIcon;
     private ObjectAnimator refreshAnimation;
-    private boolean checkingAppUpdate;
-    private GitHubUpdates.Result appUpdateResult;
-    private TextView appUpdateButton;
-    private TextView appUpdateStatus;
-    private TextView appUpdateLink;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        prefs = getSharedPreferences("schedule_ui", MODE_PRIVATE);
-        mode = prefs.getInt("mode", 0);
-        palette = prefs.getInt("palette", 0);
-        selectedGroup = prefs.getString("group", null);
+        settings = new AppSettings(this);
+        selectedGroup = settings.group();
+        String savedDatePreference = settings.selectedDate();
+        if (savedDatePreference != null) {
+            try {
+                selectedDay = LocalDate.parse(savedDatePreference);
+                pickedDate = true;
+            } catch (java.time.format.DateTimeParseException invalid) {
+                settings.setSelectedDate(null);
+            }
+        }
+        connectivity = getSystemService(ConnectivityManager.class);
+        networkProblem = ScheduleBackground.networkProblem(this);
+        lastCollegeDate = LocalDate.now(COLLEGE_ZONE);
+        ScheduleBackground.configure(this);
         if (state != null) {
             tab = state.getInt("tab");
+            settingsPage = state.getInt("settingsPage", -1);
+            settingsPageScroll = state.getInt("settingsPageScroll");
             String savedDate = state.getString("day");
             if (savedDate != null) selectedDay = LocalDate.parse(savedDate);
             pickedDate = state.getBoolean("pickedDate");
@@ -112,7 +185,7 @@ public final class MainActivity extends Activity {
         repository = new ScheduleRepository(getApplicationContext());
         extractor = new ScheduleExtractor(getApplicationContext());
         makeShell();
-        render(false);
+        render(null);
         network.execute(() -> {
             List<ScheduleRepository.Day> cached;
             try {
@@ -121,13 +194,20 @@ public final class MainActivity extends Activity {
                 cached = Collections.emptyList();
             }
             long checked = repository.lastChecked();
+            long size = readArchiveSize();
             List<ScheduleRepository.Day> initial = cached;
             runOnUiThread(() -> {
                 if (destroyed) return;
                 loadingCache = false;
                 lastChecked = checked;
+                archiveSize = size;
                 applyDays(initial);
-                startRefresh(false);
+                rebuildReminders();
+                if (settings.background() && ScheduleBackground.mayUseNetwork(this)) {
+                    startRefresh(false);
+                } else {
+                    renderData();
+                }
             });
         });
     }
@@ -136,6 +216,8 @@ public final class MainActivity extends Activity {
         rememberScroll();
         rememberOriginal();
         state.putInt("tab", tab);
+        state.putInt("settingsPage", settingsPage);
+        state.putInt("settingsPageScroll", settingsPageScroll);
         if (selectedDay != null) state.putString("day", selectedDay.toString());
         state.putBoolean("pickedDate", pickedDate);
         state.putIntArray("scroll", scrollPositions.clone());
@@ -145,12 +227,52 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(state);
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        visible = true;
+        updateNetwork();
+        if (connectivity != null && !watchingNetwork) {
+            connectivity.registerDefaultNetworkCallback(networkCallback);
+            watchingNetwork = true;
+        }
+        IntentFilter filter = new IntentFilter(Intent.ACTION_TIME_CHANGED);
+        filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+        filter.addAction(Intent.ACTION_DATE_CHANGED);
+        registerReceiver(clockChanges, filter);
+        watchArchiveChanges();
+        clockTick.run();
+        if (!loadingCache) reloadArchive();
+    }
+
+    @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private void watchArchiveChanges() {
+        IntentFilter filter = new IntentFilter(ScheduleBackground.ARCHIVE_UPDATED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(archiveChanges, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            // Before API 33, a signature permission protects this receiver.
+            registerReceiver(archiveChanges, filter, ScheduleBackground.INTERNAL_ARCHIVE_UPDATE, null);
+        }
+    }
+
+    @Override protected void onStop() {
+        visible = false;
+        main.removeCallbacks(clockTick);
+        if (watchingNetwork) {
+            connectivity.unregisterNetworkCallback(networkCallback);
+            watchingNetwork = false;
+        }
+        unregisterReceiver(clockChanges);
+        unregisterReceiver(archiveChanges);
+        super.onStop();
+    }
+
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         rememberScroll();
         rememberOriginal();
         makeShell();
-        render(false);
+        render(null);
     }
 
     @Override protected void onDestroy() {
@@ -160,13 +282,14 @@ public final class MainActivity extends Activity {
         network.shutdownNow();
         parsing.shutdownNow();
         viewer.shutdownNow();
-        appUpdateWorker.shutdownNow();
         super.onDestroy();
     }
 
     @Override public void onBackPressed() {
         if (originalFormat != null) {
             leaveOriginal();
+        } else if (tab == SETTINGS && settingsPage >= 0) {
+            openSettingsPage(-1);
         } else if (tab != SCHEDULE) {
             switchTab(SCHEDULE);
         } else {
@@ -175,7 +298,8 @@ public final class MainActivity extends Activity {
     }
 
     private void makeShell() {
-        ui = new ScheduleUi(this, mode, palette);
+        ui = new ScheduleUi(this, settings.mode(), settings.palette(), settings.textScale(),
+                settings.compact(), settings.animationScale(), settings.glass());
         Window window = getWindow();
         window.setStatusBarColor(Color.TRANSPARENT);
         window.setNavigationBarColor(Color.TRANSPARENT);
@@ -197,7 +321,7 @@ public final class MainActivity extends Activity {
             decor.setSystemUiVisibility(flags);
         }
 
-        LinearLayout shell = column();
+        FrameLayout shell = new FrameLayout(this);
         shell.setBackgroundColor(ui.background);
         shell.setClipChildren(false);
         shell.setClipToPadding(false);
@@ -212,11 +336,15 @@ public final class MainActivity extends Activity {
             return insets;
         });
         content = new FrameLayout(this);
-        shell.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+        shell.addView(content, new FrameLayout.LayoutParams(-1, -1));
         navigation = new ScheduleUi.GlassNavigation(ui, tab, this::switchTab);
-        LinearLayout.LayoutParams navParams = new LinearLayout.LayoutParams(-1, -2);
-        navParams.setMargins(ui.dp(15), ui.dp(6), ui.dp(15), ui.dp(8));
+        FrameLayout.LayoutParams navParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        navParams.setMargins(ui.dp(15), 0, ui.dp(15), ui.dp(8));
         shell.addView(navigation, navParams);
+        navigation.setBackdrop(content);
+        navigation.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (bottom - top != oldBottom - oldTop) updateNavClearance();
+        });
         setContentView(shell);
         shell.requestApplyInsets();
     }
@@ -229,12 +357,13 @@ public final class MainActivity extends Activity {
         originalViewport = null;
         tab = nextTab;
         navigation.select(tab);
-        render(true);
+        render(Motion.TAB);
     }
 
     private void rememberScroll() {
         if (scroll != null && scrollHasData && scroll.isLaidOut()) {
-            scrollPositions[tab] = scroll.getScrollY();
+            if (tab == SETTINGS && settingsPage >= 0) settingsPageScroll = scroll.getScrollY();
+            else scrollPositions[tab] = scroll.getScrollY();
         }
     }
 
@@ -245,7 +374,13 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void render(boolean animate) {
+    private void render(Motion motion) {
+        lessonCards.clear();
+        timeline = Collections.emptyList();
+        cardDate = null;
+        refreshDetailView = null;
+        dayStatus = null;
+        countdown = null;
         if (original != null) {
             original.close();
             original = null;
@@ -253,9 +388,6 @@ public final class MainActivity extends Activity {
         if (refreshAnimation != null) refreshAnimation.cancel();
         refreshAnimation = null;
         refreshIcon = null;
-        appUpdateButton = null;
-        appUpdateStatus = null;
-        appUpdateLink = null;
         scroll = null;
         scrollHasData = false;
         content.removeAllViews();
@@ -276,20 +408,19 @@ public final class MainActivity extends Activity {
                 addHeader(screen, "Архив", null, -1, null, null);
                 addArchive(screen);
             } else {
-                addHeader(screen, "Настройки", null, -1, null, null);
+                boolean nested = settingsPage >= 0;
+                addHeader(screen, nested ? SETTINGS_PAGES[settingsPage] : "Настройки", null,
+                        nested ? Icon.LEFT : -1, "Назад к настройкам", () -> openSettingsPage(-1));
                 addSettings(screen);
             }
             if (scroll != null) {
                 ScrollView destination = scroll;
-                int offset = scrollPositions[tab];
+                int offset = tab == SETTINGS && settingsPage >= 0 ? settingsPageScroll : scrollPositions[tab];
                 destination.post(() -> destination.scrollTo(0, offset));
             }
         }
-        if (animate) {
-            screen.setAlpha(.65f);
-            screen.setTranslationY(ui.dp(7));
-            screen.animate().alpha(1f).translationY(0).setDuration(210).setInterpolator(ScheduleUi.EASE).start();
-        }
+        navigation.invalidateBackdrop();
+        if (motion != null) ui.animate(screen, motion);
     }
 
     private void addHeader(LinearLayout screen, String title, String subtitle, int icon,
@@ -327,24 +458,33 @@ public final class MainActivity extends Activity {
         screen.addView(sheet, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout page = scrolling(sheet);
         if (day == null) {
-            String title = loadingCache || refreshing ? "Загрузка расписания…" : "Расписание ещё не загружено";
-            String body = loadingCache || refreshing ? "Проверяем публикации колледжа."
-                    : updateProblem == null ? "Нажмите кнопку обновления." : updateProblem;
-            page.addView(notice(title, body));
+            boolean waiting = loadingCache || refreshing;
+            String title = waiting ? "Загрузка расписания…"
+                    : updateProblem != null ? "Не удалось обновить расписание" : "Расписание ещё не загружено";
+            page.addView(notice(title, waiting ? "Ищем доступные документы расписания."
+                    : "Потяните вниз или нажмите кнопку обновления."));
+            addWithTop(page, updateStatus(), 9);
+            if (waiting) ui.animate(page, Motion.LOADING);
             return;
         }
 
         ScheduleExtractor.Result table = parsed.get(revision(day));
         String group = table == null ? selectedGroup : resolvedGroup(table);
         page.addView(scheduleControls(day, table, group));
+        dayStatus = ui.text("", 14, ui.ink, true);
+        markHeading(dayStatus);
+        addWithTop(page, dayStatus, 12);
+        setText(dayStatus, dayLabel(day.date, null, ZonedDateTime.now()));
         addWithTop(page, updateStatus(), 9);
-        addWithTop(page, originals(day), 12);
+        addWithTop(page, originalButton(day), 12);
 
         if (table == null) {
             boolean failed = revision(day).equals(failedParsingKey);
             String title = failed ? "Таблицу не удалось прочитать" : "Готовим таблицу…";
             String body = failed ? "Откройте оригинал расписания." : "Обрабатываем сохранённое расписание.";
-            addWithTop(page, notice(title, body), 12);
+            View state = notice(title, body);
+            addWithTop(page, state, 12);
+            if (!failed) ui.animate(state, Motion.LOADING);
             return;
         }
         if (table.warning != null) {
@@ -364,10 +504,11 @@ public final class MainActivity extends Activity {
             return;
         }
         if (rows.isEmpty()) {
-            addWithTop(page, notice("Нет строк для этой группы", "Проверьте выбранную группу или откройте оригинал."), 12);
+            setText(dayStatus, "Занятий нет");
+            addWithTop(page, notice("В расписании группы нет занятий", "При необходимости сверьтесь с оригиналом."), 12);
             return;
         }
-        showTable(sheet, page, rows);
+        showCards(page, day.date, rows);
     }
 
     private LinearLayout scheduleControls(ScheduleRepository.Day day, ScheduleExtractor.Result table, String group) {
@@ -377,7 +518,7 @@ public final class MainActivity extends Activity {
         String capitalized = weekday.substring(0, 1).toUpperCase(RUSSIAN) + weekday.substring(1);
         String dateTitle = day.date.getYear() == LocalDate.now(COLLEGE_ZONE).getYear()
                 ? DATE.format(day.date) : FULL_DATE.format(day.date);
-        LinearLayout date = selector(capitalized, dateTitle, days.size() > 1, this::chooseDate);
+        LinearLayout date = selector(capitalized, dateTitle, !days.isEmpty(), this::chooseDate);
         boolean anotherGroupAvailable = table != null && !table.groups.isEmpty()
                 && (table.groups.size() > 1 || (group != null && !table.groups.containsKey(group)));
         LinearLayout groups = selector("Группа", group == null ? "—" : group,
@@ -418,56 +559,54 @@ public final class MainActivity extends Activity {
     }
 
     private View updateStatus() {
-        String text;
-        if (refreshing) text = "Проверяем обновления…";
-        else if (lastChecked > 0) text = "Последнее обновление · " + CHECKED.format(Instant.ofEpochMilli(lastChecked));
-        else text = "Сохранённое расписание";
         LinearLayout block = column();
-        TextView checked = ui.text(text, 12, ui.muted, false);
-        checked.setPadding(ui.dp(3), 0, ui.dp(3), 0);
-        block.addView(checked);
+        if (networkProblem != null) {
+            addWithTop(block, ui.text(networkProblem, 13, ui.warning, true), 4);
+        }
+        if (refreshing) {
+            if (ui.duration(750) > 0) {
+                ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                progress.setIndeterminate(true);
+                progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ui.accent));
+                progress.setContentDescription("Обновление расписания");
+                block.addView(progress, new LinearLayout.LayoutParams(-1, ui.dp(8)));
+            }
+            refreshDetailView = ui.text(refreshDetail, 13, ui.ink, false);
+            refreshDetailView.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            addWithTop(block, refreshDetailView, 5);
+        } else if (loadingCache) {
+            addWithTop(block, ui.text("Читаем локальный архив…", 13, ui.muted, false), 4);
+        }
+        if (lastChecked > 0) {
+            addWithTop(block, ui.text("Последняя проверка · " + CHECKED.format(Instant.ofEpochMilli(lastChecked)),
+                    12, ui.muted, false), 4);
+        }
         if (updateProblem != null && !refreshing) {
             TextView detail = ui.text(updateProblem, 13, ui.warning, false);
-            detail.setPadding(ui.dp(3), 0, ui.dp(3), 0);
+            detail.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             addWithTop(block, detail, 4);
+            ui.animate(detail, Motion.STATUS);
         }
         return block;
     }
 
-    private View originals(ScheduleRepository.Day day) {
-        LinearLayout formats = new LinearLayout(this);
-        formats.setGravity(Gravity.CENTER_VERTICAL);
-        Icon icon = new Icon(ui, Icon.FILE, ui.muted);
-        formats.addView(icon, new LinearLayout.LayoutParams(ui.dp(25), ui.dp(24)));
-        TextView label = ui.text("Оригинал", 14, ui.muted, true);
-        label.setPadding(ui.dp(5), 0, 0, 0);
-        formats.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        if (day.pdf != null) addFormat(formats, "PDF");
-        if (day.png != null) addFormat(formats, "PNG");
-        return formats;
-    }
-
-    private void addFormat(LinearLayout formats, String format) {
-        TextView button = ui.button(format, true, () -> {
+    private View originalButton(ScheduleRepository.Day day) {
+        return ui.button("Оригинал", true, () -> {
             rememberScroll();
-            originalFormat = format;
+            originalFormat = day.pdf != null ? "PDF" : "PNG";
             originalPage = 0;
             originalViewport = null;
-            render(true);
+            render(Motion.ORIGINAL);
         });
-        button.setContentDescription("Открыть оригинал " + format);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
-        params.leftMargin = ui.dp(6);
-        formats.addView(button, params);
     }
 
     private void addOriginal(LinearLayout screen, ScheduleRepository.Day day, File file) {
         addHeader(screen, "Оригинал", FULL_DATE.format(day.date) + " · " + originalFormat,
-                Icon.LEFT, "Вернуться к таблице", this::leaveOriginal);
+                Icon.LEFT, "Вернуться к расписанию", this::leaveOriginal);
         original = new ScheduleOriginalView(ui, file, "PDF".equals(originalFormat), viewer,
                 originalPage, originalViewport);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, 0, 1);
-        params.setMargins(ui.dp(15), 0, ui.dp(15), ui.dp(5));
+        params.setMargins(ui.dp(15), 0, ui.dp(15), navClearance());
         screen.addView(original, params);
     }
 
@@ -475,176 +614,295 @@ public final class MainActivity extends Activity {
         originalFormat = null;
         originalPage = 0;
         originalViewport = null;
-        render(true);
+        render(Motion.ORIGINAL);
     }
 
-    private void showTable(FrameLayout sheet, LinearLayout page, List<ScheduleExtractor.Lesson> rows) {
+    private void showCards(LinearLayout page, LocalDate date, List<ScheduleExtractor.Lesson> lessons) {
         scrollHasData = true;
-        LinearLayout table = column();
-        table.setBackground(ui.rounded(ui.surface, 19, ui.stroke));
-        table.setClipToOutline(true);
-        table.addView(tableHeader());
-        for (int i = 0; i < rows.size(); i++) {
-            View separator = new View(this);
-            separator.setBackgroundColor(ui.stroke);
-            table.addView(separator, new LinearLayout.LayoutParams(-1, Math.max(1, ui.dp(1))));
-            ScheduleExtractor.Lesson lesson = rows.get(i);
-            if (lesson.merged) {
-                LinearLayout note = new LinearLayout(this);
-                if (ui.stackedTable) note.setOrientation(LinearLayout.VERTICAL);
-                note.setGravity(Gravity.CENTER_VERTICAL);
-                note.setBackgroundColor(ui.soft);
-                note.setPadding(ui.dp(10), ui.dp(9), ui.dp(10), ui.dp(9));
-                note.setMinimumHeight(ui.dp(41));
-                TextView text = ui.text(lesson.subject, 14, ui.accent, true);
-                note.addView(text, ui.stackedTable ? new LinearLayout.LayoutParams(-1, -2)
-                        : new LinearLayout.LayoutParams(0, -2, 1));
-                String extra = lesson.time.isEmpty() ? lesson.room : lesson.time;
-                if (!extra.isEmpty()) {
-                    TextView detail = ui.text(extra, 12, ui.accent, false);
-                    if (ui.stackedTable) {
-                        addWithTop(note, detail, 3);
-                    } else {
-                        detail.setPadding(ui.dp(8), 0, 0, 0);
-                        note.addView(detail);
-                    }
-                }
-                table.addView(note);
-            } else if (ui.stackedTable) {
-                table.addView(stackedLesson(lesson, i % 2 == 1));
-            } else {
-                table.addView(tableRow(lesson.number, lesson.time, lesson.subject, lesson.room, false, i % 2 == 1));
+        cardDate = date;
+        cardZone = ZoneId.systemDefault();
+        timeline = LessonTimeline.sorted(date, cardZone, lessons);
+        if (settings.countdown()) {
+            countdown = ui.text("", 14, ui.accent, true);
+            addWithTop(page, countdown, spacing(7));
+        }
+        int index = 0;
+        for (LessonTimeline.Entry entry : timeline) {
+            LessonCard card = new LessonCard(entry);
+            lessonCards.add(card);
+            addWithTop(page, card.layout, spacing(9));
+            if (index++ < 4 && scrollPositions[SCHEDULE] == 0) ui.animate(card.layout, Motion.CARD);
+        }
+        updateTimeline(ZonedDateTime.now(cardZone));
+    }
+
+    private final class LessonCard {
+        final LessonTimeline.Entry entry;
+        final LinearLayout layout = column();
+        final TextView label;
+        final TextView subject;
+        final TextView detail;
+        final TextView time;
+        LessonTimeline.State previous;
+
+        LessonCard(LessonTimeline.Entry entry) {
+            this.entry = entry;
+            ScheduleExtractor.Lesson lesson = entry.lesson;
+            int vertical = spacing(13);
+            layout.setPadding(ui.dp(15), ui.dp(vertical), ui.dp(15), ui.dp(vertical));
+            label = ui.text("", 12, ui.accent, true);
+            layout.addView(label);
+            time = ui.mono(lesson.time.replaceAll(" *[–—-] *", " – "), 16, ui.ink, true);
+            if (!lesson.time.isEmpty()) addWithTop(layout, time, spacing(5));
+            subject = ui.text(lesson.subject.isEmpty() ? "Занятие" : lesson.subject, 17, ui.ink, true);
+            addWithTop(layout, subject, spacing(4));
+            String metadata = lesson.number.isEmpty() ? "" : "Пара " + lesson.number;
+            if (!lesson.room.isEmpty()) metadata += (metadata.isEmpty() ? "" : "  ·  ") + "Ауд. " + lesson.room;
+            detail = ui.text(metadata, 13, ui.muted, false);
+            if (!metadata.isEmpty()) addWithTop(layout, detail, spacing(5));
+        }
+
+        void show(LessonTimeline.State state) {
+            if (state == previous) return;
+            previous = state;
+            boolean current = state == LessonTimeline.State.CURRENT;
+            boolean next = state == LessonTimeline.State.NEXT && settings.highlightNext();
+            boolean past = state == LessonTimeline.State.PAST;
+            boolean dim = past && settings.dimPast();
+            String description = current ? "Сейчас" : next ? "Следующая" : dim ? "Завершено" : "";
+            setText(label, description);
+            label.setVisibility(description.isEmpty() ? View.GONE : View.VISIBLE);
+            label.setTextColor(dim ? ui.muted : ui.accent);
+            time.setTextColor(dim ? ui.muted : current || next ? ui.accent : ui.ink);
+            subject.setTextColor(dim ? ui.muted : ui.ink);
+            layout.setBackground(ui.rounded(current ? ui.tint : dim ? ui.soft : ui.surface,
+                    17, current || next ? ui.accent : ui.stroke));
+        }
+    }
+
+    private void updateClock() {
+        LocalDate collegeDate = LocalDate.now(COLLEGE_ZONE);
+        if (!collegeDate.equals(lastCollegeDate)) {
+            lastCollegeDate = collegeDate;
+            if (!pickedDate && originalFormat == null) {
+                LocalDate old = selectedDay;
+                applyDays(days);
+                if (!java.util.Objects.equals(old, selectedDay)) rerenderData();
             }
         }
-        addWithTop(page, table, 12);
-
-        LinearLayout sticky = tableHeader();
-        sticky.setBackground(ui.rounded(ui.tint, 13, ui.stroke));
-        sticky.setVisibility(View.INVISIBLE);
-        sticky.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        FrameLayout.LayoutParams stickyParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
-        stickyParams.setMargins(ui.dp(15), 0, ui.dp(15), 0);
-        sheet.addView(sticky, stickyParams);
-        ScrollView tableScroll = scroll;
-        tableScroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
-            boolean dock = y >= table.getTop() && y < table.getBottom() - sticky.getHeight();
-            sticky.setVisibility(dock ? View.VISIBLE : View.INVISIBLE);
-        });
-    }
-
-    private LinearLayout tableHeader() {
-        if (ui.stackedTable) {
-            LinearLayout header = column();
-            header.setBackgroundColor(ui.tint);
-            header.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
-            TextView title = ui.text("Занятия", 14, ui.accent, true);
-            markHeading(title);
-            header.addView(title);
-            return header;
+        if (dayStatus == null || currentDay() == null) return;
+        ZonedDateTime now = ZonedDateTime.now();
+        if (cardDate == null) return;
+        if (!now.getZone().equals(cardZone)) {
+            // A time-zone change invalidates the resolved offsets, including overnight lessons.
+            rerenderData();
+        } else {
+            updateTimeline(now);
         }
-        return tableRow("№", "Время", "Предмет", "Каб.", true, false);
     }
 
-    private LinearLayout stackedLesson(ScheduleExtractor.Lesson lesson, boolean striped) {
-        LinearLayout row = column();
-        row.setBackgroundColor(striped ? ui.soft : ui.surface);
-        row.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
-        row.addView(ui.text(lesson.subject.isEmpty() ? "—" : lesson.subject, 14, ui.ink, true));
-        String number = lesson.number.isEmpty() ? "" : "№ " + lesson.number;
-        String time = lesson.time.replaceFirst("(?<=\\d)[ \\u00a0]*[–—-][ \\u00a0]*(?=\\d)", " – ");
-        String timing = number.isEmpty() || time.isEmpty() ? number + time : number + " · " + time;
-        if (!timing.isEmpty()) addWithTop(row, ui.text(timing, 12, ui.muted, false), 4);
-        if (!lesson.room.isEmpty()) addWithTop(row, ui.text("Каб. " + lesson.room, 12, ui.muted, false), 3);
-        return row;
+    private void updateTimeline(ZonedDateTime now) {
+        LessonTimeline status = new LessonTimeline(timeline, now);
+        for (LessonCard card : lessonCards) card.show(status.state(card.entry, now));
+        setText(dayStatus, dayLabel(cardDate, status, now));
+        if (countdown == null) return;
+        List<String> timers = new ArrayList<>(2);
+        if (status.current != null) timers.add("До конца пары · " + duration(now, status.current.end));
+        if (status.next != null && !cardDate.isBefore(now.toLocalDate())) {
+            timers.add("До начала следующей · " + duration(now, status.next.start));
+        }
+        String text = String.join("\n", timers);
+        setText(countdown, text);
+        countdown.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    private LinearLayout tableRow(String number, String time, String subject, String room,
-                                  boolean heading, boolean striped) {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinimumHeight(ui.dp(heading ? 38 : 54));
-        row.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6));
-        row.setBackgroundColor(heading ? ui.tint : striped ? ui.soft : ui.surface);
-        int textColor = heading ? ui.accent : ui.ink;
-        TextView num = ui.text(number.isEmpty() ? "—" : number, 13, textColor, heading);
-        num.setGravity(Gravity.CENTER);
-        row.addView(num, new LinearLayout.LayoutParams(ui.numberColumnWidth, -2));
-        String displayedTime = heading ? time : time.replaceFirst("(?<=\\d)[ \\u00a0]*[–—-][ \\u00a0]*(?=\\d)", " –\n");
-        TextView clock = ui.text(displayedTime.isEmpty() ? "—" : displayedTime, 12, heading ? textColor : ui.muted, heading);
-        clock.setGravity(Gravity.CENTER);
-        row.addView(clock, new LinearLayout.LayoutParams(ui.timeColumnWidth, -2));
-        TextView subjectView = ui.text(subject.isEmpty() ? "—" : subject, 14, textColor, true);
-        subjectView.setPadding(ui.dp(5), 0, ui.dp(5), 0);
-        row.addView(subjectView, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView roomView = ui.text(room.isEmpty() ? "—" : room, 12, heading ? textColor : ui.muted, heading);
-        roomView.setGravity(Gravity.CENTER);
-        row.addView(roomView, new LinearLayout.LayoutParams(ui.roomColumnWidth, -2));
-        if (heading) markHeading(row);
-        return row;
+    private static String dayLabel(LocalDate date, LessonTimeline status, ZonedDateTime now) {
+        if (status != null && status.current != null) return "Идёт занятие";
+        if (status != null && status.entries.stream().noneMatch(entry -> !entry.lesson.merged)) {
+            return "Занятий нет";
+        }
+        int order = date.compareTo(now.toLocalDate());
+        if (order < 0) return "Учебный день прошёл";
+        if (order > 0) return "Предстоящий учебный день";
+        if (status == null) return "Сегодня";
+        boolean known = status.entries.stream().allMatch(entry -> entry.lesson.merged || entry.end != null);
+        if (status.next == null) return known ? "Занятия на сегодня закончились" : "Учебный день";
+        boolean started = status.entries.stream().anyMatch(entry ->
+                !entry.lesson.merged && entry.end != null && !now.isBefore(entry.end));
+        return started ? "Перерыв между занятиями" : "Занятия ещё не начались";
+    }
+
+    private static String duration(ZonedDateTime now, ZonedDateTime target) {
+        long minutes = LessonTimeline.minutesUntil(now, target);
+        if (minutes < 60) return minutes + " мин";
+        if (minutes < 1440) return minutes / 60 + " ч " + minutes % 60 + " мин";
+        return minutes / 1440 + " д " + minutes % 1440 / 60 + " ч";
+    }
+
+    private static void setText(TextView view, String text) {
+        if (view != null && !TextUtils.equals(view.getText(), text)) view.setText(text);
     }
 
     private void chooseDate() {
         List<ScheduleRepository.Day> offeredDays = new ArrayList<>(days);
-        String[] dates = new String[offeredDays.size()];
-        int current = -1;
-        for (int i = 0; i < offeredDays.size(); i++) {
-            LocalDate date = offeredDays.get(i).date;
-            dates[i] = FULL_DATE.format(date) + " · " + WEEKDAY.format(date);
-            if (date.equals(selectedDay)) current = i;
-        }
-        new AlertDialog.Builder(this, dialogTheme()).setTitle("Дата расписания")
-                .setSingleChoiceItems(dates, current, (dialog, option) -> {
+        LinearLayout body = column();
+        body.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(8));
+        EditText search = new EditText(ui.dialogContext(dialogTheme()));
+        search.setSingleLine(true);
+        search.setTextColor(ui.ink);
+        search.setHintTextColor(ui.muted);
+        search.setHint("Число, месяц или ДД.ММ.ГГГГ");
+        search.setContentDescription("Поиск по дате");
+        search.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+        search.setMinHeight(ui.dp(48));
+        body.addView(search);
+        ScrollView results = new ScrollView(this);
+        LinearLayout list = column();
+        results.addView(list);
+        int height = Math.min(290, getResources().getConfiguration().screenHeightDp / 3);
+        body.addView(results, new LinearLayout.LayoutParams(-1, ui.dp(height)));
+        AlertDialog dialog = new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Дата расписания")
+                .setView(body).setNegativeButton("Отмена", null).create();
+        Runnable filter = () -> {
+            String query = search.getText().toString().trim().toLowerCase(RUSSIAN).replace('/', '.');
+            list.removeAllViews();
+            for (ScheduleRepository.Day day : offeredDays) {
+                String date = FULL_DATE.format(day.date) + " · " + WEEKDAY.format(day.date);
+                String numeric = NUMERIC_DATE.format(day.date);
+                if (!date.toLowerCase(RUSSIAN).contains(query) && !numeric.contains(query)
+                        && !day.date.toString().contains(query)) continue;
+                addWithTop(list, settingRow(date, day.date.equals(selectedDay), 0, () -> {
                     dialog.dismiss();
-                    openDay(offeredDays.get(option).date);
-                }).setNegativeButton("Отмена", null).show();
+                    openDay(day.date);
+                }), 5);
+            }
+            if (list.getChildCount() == 0) addWithTop(list, ui.text("Даты не найдены", 15, ui.muted, false), 10);
+            results.scrollTo(0, 0);
+        };
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) { filter.run(); }
+            @Override public void afterTextChanged(Editable value) {}
+        });
+        body.setFocusableInTouchMode(true);
+        body.requestFocus();
+        filter.run();
+        showDialog(dialog);
     }
 
     private void chooseGroup(ScheduleExtractor.Result table) {
-        List<String> groups = new ArrayList<>(table.groups.keySet());
-        new AlertDialog.Builder(this, dialogTheme()).setTitle("Группа")
-                .setSingleChoiceItems(groups.toArray(new String[0]), groups.indexOf(resolvedGroup(table)), (dialog, option) -> {
+        chooseGroup(new ArrayList<>(table.groups.keySet()), resolvedGroup(table));
+    }
+
+    private void chooseGroup(List<String> groups, String current) {
+        showDialog(new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Основная группа")
+                .setSingleChoiceItems(groups.toArray(new String[0]), groups.indexOf(current), (dialog, option) -> {
                     dialog.dismiss();
-                    selectedGroup = groups.get(option);
-                    prefs.edit().putString("group", selectedGroup).apply();
-                    scrollPositions[SCHEDULE] = 0;
-                    render(false);
-                }).setNegativeButton("Отмена", null).show();
+                    setGroup(groups.get(option));
+                }).setNeutralButton("Автовыбор", (dialog, which) -> setGroup(null))
+                .setNegativeButton("Отмена", null).create());
+    }
+
+    private void setGroup(String group) {
+        selectedGroup = group;
+        settings.setGroup(group);
+        scrollPositions[SCHEDULE] = 0;
+        render(Motion.GROUP);
+        rebuildReminders();
     }
 
     private int dialogTheme() {
-        return ui.dark ? android.R.style.Theme_Material_Dialog_Alert : android.R.style.Theme_Material_Light_Dialog_Alert;
+        return ui.dark ? R.style.ScheduleDialogDark : R.style.ScheduleDialogLight;
+    }
+
+    private void showDialog(AlertDialog dialog) {
+        ui.showDialog(dialog);
     }
 
     private void addArchive(LinearLayout screen) {
         FrameLayout sheet = new FrameLayout(this);
         screen.addView(sheet, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout box = scrolling(sheet);
+        scrollHasData = true;
+        box.addView(ui.text("Размер архива · " + sizeLabel(), 14, ui.muted, false));
+        addStorageMessage(box);
         if (days.isEmpty()) {
-            box.addView(notice(loadingCache || refreshing ? "Загрузка расписания…" : "Архив пока пуст",
-                    "Скачанные дни можно открыть здесь без интернета."));
+            addWithTop(box, notice(loadingCache ? "Читаем архив…" : "Архив пока пуст",
+                    "Скачанные документы можно открыть здесь без интернета."), 10);
             return;
         }
-        scrollHasData = true;
         for (ScheduleRepository.Day day : days) {
+            LinearLayout container = column();
+            container.setBackground(ui.rounded(ui.surface, 19, ui.stroke));
+            container.setPadding(ui.dp(10), ui.dp(3), ui.dp(10), ui.dp(4));
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(ui.dp(13), ui.dp(12), ui.dp(11), ui.dp(12));
-            row.setMinimumHeight(ui.dp(72));
-            row.setBackground(ui.clickable(ui.surface, 19, ui.stroke));
+            row.setPadding(ui.dp(3), ui.dp(8), ui.dp(1), ui.dp(8));
+            row.setMinimumHeight(ui.dp(64));
+            row.setBackground(ui.clickable(ui.surface, 16, 0));
             row.setFocusable(true);
             row.setOnClickListener(view -> openDay(day.date));
             Icon calendar = new Icon(ui, Icon.CALENDAR, ui.accent);
+            calendar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             calendar.setBackground(ui.rounded(ui.tint, 14, 0));
-            row.addView(calendar, squareParams(ui.dp(44), 0, 12));
+            row.addView(calendar, squareParams(ui.dp(38), 0, 10));
             LinearLayout details = column();
             details.addView(ui.text(FULL_DATE.format(day.date), 16, ui.ink, true));
             addWithTop(details, ui.text(WEEKDAY.format(day.date), 13, ui.muted, false), 4);
             row.addView(details, new LinearLayout.LayoutParams(0, -2, 1));
             String format = day.pdf != null && day.png != null ? "PDF · PNG" : day.pdf != null ? "PDF" : "PNG";
-            row.addView(ui.text(format, 11, ui.accent, true));
-            row.addView(new Icon(ui, Icon.RIGHT, ui.accent), squareParams(ui.dp(22), 6, 0));
-            addWithTop(box, row, box.getChildCount() == 0 ? 0 : 7);
+            row.addView(ui.mono(format, 11, ui.accent, true));
+            row.addView(new Icon(ui, Icon.RIGHT, ui.accent), squareParams(ui.dp(20), 3, 0));
+            container.addView(row);
+            TextView delete = ui.button("Удалить документ", false, () -> chooseDocumentToDelete(day));
+            delete.setTextColor(ui.error);
+            delete.setContentDescription("Удалить документ за " + FULL_DATE.format(day.date));
+            delete.setEnabled(!changingStorage);
+            container.addView(delete);
+            addWithTop(box, container, spacing(8));
         }
+    }
+
+    private void chooseDocumentToDelete(ScheduleRepository.Day day) {
+        if (day.pdf == null || day.png == null) {
+            confirmDelete(day.date, day.pdf != null ? "PDF" : "PNG");
+            return;
+        }
+        String[] formats = {"PDF", "PNG"};
+        showDialog(new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Какой документ удалить?")
+                .setItems(formats, (dialog, option) -> confirmDelete(day.date, formats[option]))
+                .setNegativeButton("Отмена", null).create());
+    }
+
+    private void confirmDelete(LocalDate date, String format) {
+        confirm("Удалить " + format + " за " + FULL_DATE.format(date) + "?",
+                "Документ исчезнет из локального архива.", "Удалить",
+                () -> changeStorage(() -> repository.deleteDocument(date, format.toLowerCase(Locale.ROOT)),
+                        "Документ удалён.", true));
+    }
+
+    private void confirm(String title, String detail, String action, Runnable onConfirm) {
+        showDialog(new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle(title).setMessage(detail)
+                .setNegativeButton("Отмена", null).setPositiveButton(action, (dialog, which) -> onConfirm.run())
+                .create());
+    }
+
+    private String sizeLabel() {
+        return Formatter.formatFileSize(this, archiveSize);
+    }
+
+    private void addStorageMessage(LinearLayout box) {
+        if (storageMessage == null) return;
+        TextView status = ui.text(storageMessage, 14, ui.muted, false);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        addWithTop(box, status, 7);
+    }
+
+    private void openSettingsPage(int page) {
+        rememberScroll();
+        settingsPage = page;
+        settingsPageScroll = 0;
+        render(Motion.SETTINGS);
     }
 
     private void addSettings(LinearLayout screen) {
@@ -652,98 +910,191 @@ public final class MainActivity extends Activity {
         screen.addView(sheet, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout box = scrolling(sheet);
         scrollHasData = true;
-        box.addView(settingsHeader("Тема"));
-        LinearLayout themes = column();
-        for (int i = 0; i < ScheduleUi.MODES.length; i++) {
-            final int choice = i;
-            addWithTop(themes, settingRow(ScheduleUi.MODES[i], i == mode, 0, () -> {
-                if (mode == choice) return;
-                mode = choice;
-                saveTheme();
-            }), i == 0 ? 0 : 5);
+        switch (settingsPage) {
+            case 0:
+                addSetting(box, "Тема", ScheduleUi.MODES[settings.mode()], () ->
+                        chooseOption("Тема", ScheduleUi.MODES, settings.mode(),
+                                option -> changeNumber(NumberOption.MODE, option, true)));
+                addSetting(box, "Цветовая палитра", ScheduleUi.PALETTES[settings.palette()], this::choosePalette);
+                addToggle(box, "Компактный режим", Toggle.COMPACT);
+                addNumberPicker(box, "Размер текста", NumberOption.TEXT, "%", 85, 100, 115, 130);
+                break;
+            case 1:
+                addNumberPicker(box, "Скорость анимаций", NumberOption.SPEED, "%", 0, 50, 75, 100, 125, 150);
+                addToggle(box, "Стеклянные эффекты", Toggle.GLASS);
+                break;
+            case 2:
+                addSetting(box, "Основная группа", selectedGroup == null ? "Автовыбор" : selectedGroup,
+                        this::chooseMainGroup);
+                addToggle(box, "Показывать обратный отсчёт", Toggle.COUNTDOWN);
+                addToggle(box, "Приглушать прошедшие пары", Toggle.DIM_PAST);
+                addToggle(box, "Выделять следующую пару", Toggle.HIGHLIGHT_NEXT);
+                break;
+            case 3:
+                addToggle(box, "Уведомления об изменениях", Toggle.NOTIFY_CHANGES);
+                addToggle(box, "Уведомления перед занятиями", Toggle.NOTIFY_LESSONS);
+                addNumberPicker(box, "Время уведомления", NumberOption.REMINDER, " мин", 5, 10, 15, 20, 30, 45, 60);
+                addNumberPicker(box, "Периодичность фоновой проверки", NumberOption.PERIOD, " мин",
+                        15, 30, 60, 120, 180, 360, 720, 1440);
+                addToggle(box, "Фоновая проверка", Toggle.BACKGROUND);
+                addToggle(box, "Обновление только через Wi-Fi", Toggle.WIFI_ONLY);
+                break;
+            case 4:
+                addWithTop(box, notice("Локальный архив", sizeLabel()), 0);
+                addStorageMessage(box);
+                addSetting(box, "Очистить архив", null, () -> confirm("Очистить локальный архив?",
+                        "Все сохранённые PDF и PNG будут удалены.", "Очистить",
+                        () -> changeStorage(repository::clearArchive, "Архив очищен.", true)));
+                addSetting(box, "Очистить временный кэш", null, () -> confirm("Очистить временный кэш?",
+                        "Будут удалены временные файлы загрузки и распознавания.", "Очистить",
+                        () -> changeStorage(this::clearTemporaryCache, "Временный кэш очищен.", false)));
+                break;
+            case 5:
+                addWithTop(box, notice("Версия", BuildConfig.VERSION_NAME), 0);
+                addSetting(box, "История изменений", null, () -> showDialog(new AlertDialog.Builder(ui.dialogContext(dialogTheme()))
+                        .setTitle("Версия " + BuildConfig.VERSION_NAME)
+                        .setMessage("Исправлена загрузка документов расписания и их восстановление при ручном обновлении.")
+                        .setPositiveButton("Готово", null).create()));
+                addSetting(box, "Источник расписания", "Сайт ЧХТК", () -> showDialog(
+                        new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Источник расписания")
+                                .setMessage(ScheduleRepository.SCHEDULE_PAGE).setPositiveButton("Готово", null).create()));
+                break;
+            default:
+                for (int i = 0; i < SETTINGS_PAGES.length; i++) {
+                    int page = i;
+                    addSetting(box, SETTINGS_PAGES[i], null, () -> openSettingsPage(page));
+                }
+                break;
         }
-        addWithTop(box, themes, 9);
-        addWithTop(box, settingsHeader("Палитра"), 19);
-        LinearLayout palettes = column();
-        for (int i = 0; i < ScheduleUi.PALETTES.length; i++) {
-            final int choice = i;
-            addWithTop(palettes, settingRow(ScheduleUi.PALETTES[i], i == palette, ScheduleUi.SWATCHES[i], () -> {
-                if (palette == choice) return;
-                palette = choice;
-                saveTheme();
-            }), i == 0 ? 0 : 5);
-        }
-        addWithTop(box, palettes, 9);
-        addWithTop(box, settingsHeader("Приложение"), 19);
-        addWithTop(box, ui.text("Версия " + BuildConfig.VERSION_NAME, 14, ui.muted, false), 8);
-        appUpdateButton = ui.button("Проверить обновления", true, this::checkAppUpdates);
-        addWithTop(box, appUpdateButton, 8);
-        appUpdateStatus = ui.text("", 14, ui.muted, false);
-        appUpdateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        addWithTop(box, appUpdateStatus, 8);
-        appUpdateLink = ui.button("Открыть выпуск на GitHub", false, this::openAppUpdate);
-        addWithTop(box, appUpdateLink, 8);
-        showAppUpdateResult();
     }
 
-    private void checkAppUpdates() {
-        if (checkingAppUpdate) return;
-        if (BuildConfig.UPDATE_REPOSITORY.isEmpty()) {
-            appUpdateResult = new GitHubUpdates.Result(GitHubUpdates.Status.UNCONFIGURED);
-            showAppUpdateResult();
+    private void chooseMainGroup() {
+        if (!knownGroups.isEmpty()) {
+            chooseGroup(new ArrayList<>(knownGroups), selectedGroup);
             return;
         }
-        checkingAppUpdate = true;
-        appUpdateResult = null;
-        showAppUpdateResult();
-        appUpdateWorker.execute(() -> {
-            GitHubUpdates.Result result = GitHubUpdates.check(BuildConfig.UPDATE_REPOSITORY, BuildConfig.VERSION_NAME);
-            runOnUiThread(() -> {
-                if (destroyed || isFinishing()) return;
-                checkingAppUpdate = false;
-                appUpdateResult = result;
-                showAppUpdateResult();
-            });
+        EditText input = new EditText(ui.dialogContext(dialogTheme()));
+        input.setSingleLine(true);
+        input.setHint("Например, 21/2026");
+        input.setTextColor(ui.ink);
+        input.setHintTextColor(ui.muted);
+        input.setText(selectedGroup);
+        LinearLayout body = column();
+        body.setPadding(ui.dp(18), 0, ui.dp(18), 0);
+        body.addView(input);
+        AlertDialog dialog = new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Основная группа")
+                .setView(body).setNegativeButton("Отмена", null)
+                .setNeutralButton("Автовыбор", (window, which) -> setGroup(null))
+                .setPositiveButton("Сохранить", null).create();
+        showDialog(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String group = input.getText().toString().replaceAll("\\s+", "")
+                    .toLowerCase(Locale.ROOT).replace('a', 'а');
+            if (!group.matches("[0-9]{2,3}[а-яёa-z]?/20[0-9]{2}")) {
+                input.setError("Введите группу в формате 21/2026");
+                return;
+            }
+            dialog.dismiss();
+            setGroup(group);
         });
     }
 
-    private void showAppUpdateResult() {
-        if (tab != SETTINGS || appUpdateStatus == null) return;
-        appUpdateButton.setEnabled(!checkingAppUpdate);
-        appUpdateStatus.setVisibility(checkingAppUpdate || appUpdateResult != null ? View.VISIBLE : View.GONE);
-        appUpdateLink.setVisibility(appUpdateResult != null && appUpdateResult.releaseUrl != null
-                ? View.VISIBLE : View.GONE);
-        if (checkingAppUpdate) {
-            appUpdateStatus.setText("Проверяем обновления…");
-        } else if (appUpdateResult != null) {
-            appUpdateStatus.setText(switch (appUpdateResult.status) {
-                case UNCONFIGURED -> "Проверка станет доступна после подключения репозитория GitHub.";
-                case LATEST -> "Обновлений нет.";
-                case UPDATE_AVAILABLE -> "Доступна версия " + appUpdateResult.version + ".";
-                case RELEASE_UNAVAILABLE -> "Опубликованный выпуск на GitHub пока недоступен.";
-                case RATE_LIMITED -> "GitHub ограничил число запросов. Попробуйте позже.";
-                case UNSUPPORTED_VERSION -> "Не удалось сравнить номера версий. Тег выпуска должен иметь вид v1.2.0.";
-                case CONNECTION_FAILED -> "Не удалось подключиться к GitHub. Проверьте интернет и повторите попытку.";
-                case GITHUB_FAILED -> "Не удалось получить сведения об обновлении с GitHub.";
-            });
+    private void choosePalette() {
+        ScrollView options = new ScrollView(this);
+        LinearLayout list = column();
+        list.setPadding(ui.dp(15), 0, ui.dp(15), ui.dp(8));
+        options.addView(list);
+        AlertDialog dialog = new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Цветовая палитра")
+                .setView(options).setNegativeButton("Отмена", null).create();
+        for (int i = 0; i < ScheduleUi.PALETTES.length; i++) {
+            int option = i;
+            addWithTop(list, settingRow(ScheduleUi.PALETTES[i], settings.palette() == i,
+                    ScheduleUi.SWATCHES[i], () -> {
+                        dialog.dismiss();
+                        changeNumber(NumberOption.PALETTE, option, true);
+                    }), 5);
         }
+        showDialog(dialog);
     }
 
-    private void openAppUpdate() {
-        if (appUpdateResult == null || appUpdateResult.releaseUrl == null) return;
-        Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(appUpdateResult.releaseUrl));
-        try {
-            startActivity(open);
-        } catch (ActivityNotFoundException unavailable) {
-            appUpdateStatus.setText("На устройстве нет приложения для открытия ссылки GitHub.");
-        }
+    private void addSetting(LinearLayout box, String label, String value, Runnable action) {
+        String text = value == null ? label : label + "\n" + value;
+        View row = settingRow(text, false, 0, action);
+        if (changingStorage && settingsPage == 4) row.setEnabled(false);
+        addWithTop(box, row, box.getChildCount() == 0 ? 0 : spacing(7));
     }
 
-    private TextView settingsHeader(String label) {
-        TextView heading = ui.text(label, 16, ui.ink, true);
-        heading.setPadding(ui.dp(3), ui.dp(2), 0, 0);
-        markHeading(heading);
-        return heading;
+    private void addToggle(LinearLayout box, String label, Toggle option) {
+        Switch toggle = new Switch(this);
+        toggle.setText(label);
+        toggle.setTextColor(ui.ink);
+        toggle.setTextSize(15 * settings.textScale() / 100f);
+        toggle.setMinHeight(ui.dp(51));
+        toggle.setSwitchPadding(ui.dp(12));
+        toggle.setPadding(ui.dp(13), ui.dp(6), ui.dp(13), ui.dp(6));
+        toggle.setBackground(ui.rounded(ui.surface, 15, ui.stroke));
+        toggle.setThumbTintList(new android.content.res.ColorStateList(
+                new int[][] {new int[] {android.R.attr.state_checked}, new int[0]},
+                new int[] {ui.accent, ui.muted}));
+        toggle.setTrackTintList(android.content.res.ColorStateList.valueOf(ui.stroke));
+        toggle.setChecked(settings.get(option));
+        toggle.setOnCheckedChangeListener((button, checked) -> {
+            settings.set(option, checked);
+            if (option == Toggle.GLASS || option == Toggle.COMPACT) {
+                rebuildShell(Motion.TOGGLE);
+            } else {
+                ui.animate(toggle, Motion.TOGGLE);
+            }
+            if (option == Toggle.BACKGROUND || option == Toggle.WIFI_ONLY
+                    || option == Toggle.NOTIFY_CHANGES || option == Toggle.NOTIFY_LESSONS) {
+                ScheduleBackground.configure(this);
+                updateNetwork();
+            }
+            if (option == Toggle.NOTIFY_LESSONS) rebuildReminders();
+            if (checked && (option == Toggle.NOTIFY_CHANGES || option == Toggle.NOTIFY_LESSONS)) {
+                ScheduleBackground.requestPermission(this);
+            }
+        });
+        addWithTop(box, toggle, box.getChildCount() == 0 ? 0 : spacing(7));
+    }
+
+    private void addNumberPicker(LinearLayout box, String label, NumberOption option, String unit, int... values) {
+        int value = settings.get(option);
+        String[] display = new String[values.length];
+        int current = -1;
+        for (int i = 0; i < values.length; i++) {
+            display[i] = option == NumberOption.SPEED && values[i] == 0 ? "Выключены" : values[i] + unit;
+            if (values[i] == value) current = i;
+        }
+        int checked = current;
+        String summary = checked < 0 ? value + unit : display[checked];
+        addSetting(box, label, summary, () -> chooseOption(label, display, checked, index ->
+                changeNumber(option, values[index], option == NumberOption.SPEED || option == NumberOption.TEXT)));
+    }
+
+    private void chooseOption(String label, String[] choices, int current, IntConsumer select) {
+        showDialog(new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle(label)
+                .setSingleChoiceItems(choices, current, (dialog, option) -> {
+                    dialog.dismiss();
+                    select.accept(option);
+                }).setNegativeButton("Отмена", null).create());
+    }
+
+    private void changeNumber(NumberOption option, int value, boolean restyle) {
+        settings.set(option, value);
+        if (restyle) rebuildShell(Motion.SETTINGS);
+        else {
+            rememberScroll();
+            render(Motion.SETTINGS);
+        }
+        if (option == NumberOption.PERIOD) ScheduleBackground.configure(this);
+        if (option == NumberOption.REMINDER) rebuildReminders();
+    }
+
+    private void rebuildShell(Motion motion) {
+        rememberScroll();
+        makeShell();
+        render(motion);
     }
 
     private void markHeading(View heading) {
@@ -770,19 +1121,31 @@ public final class MainActivity extends Activity {
         return row;
     }
 
-    private void saveTheme() {
-        prefs.edit().putInt("mode", mode).putInt("palette", palette).apply();
-        rememberScroll();
-        makeShell();
-        render(true);
+    private int navClearance() {
+        return Math.max(ui.dp(NAV_CLEARANCE_DP), navigation.getHeight() + ui.dp(17));
+    }
+
+    private void updateNavClearance() {
+        int clearance = navClearance();
+        if (scroll != null && scroll.getPaddingBottom() != clearance) {
+            scroll.setPadding(0, 0, 0, clearance);
+        }
+        if (original != null) {
+            LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) original.getLayoutParams();
+            if (params.bottomMargin != clearance) {
+                params.bottomMargin = clearance;
+                original.setLayoutParams(params);
+            }
+        }
     }
 
     private LinearLayout scrolling(FrameLayout mount) {
-        scroll = new ScrollView(this);
+        scroll = tab == SCHEDULE ? new RefreshScrollView() : new ScrollView(this);
         scroll.setSmoothScrollingEnabled(true);
         scroll.setFillViewport(false);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipToPadding(false);
+        scroll.setPadding(0, 0, 0, navClearance());
         mount.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout page = column();
         page.setPadding(ui.dp(15), 0, ui.dp(15), ui.dp(10));
@@ -807,6 +1170,10 @@ public final class MainActivity extends Activity {
         return layout;
     }
 
+    private int spacing(int dp) {
+        return settings.compact() ? Math.round(dp * .7f) : dp;
+    }
+
     private void addWithTop(LinearLayout parent, View child, int top) {
         LinearLayout.LayoutParams item = new LinearLayout.LayoutParams(-1, -2);
         item.topMargin = ui.dp(top);
@@ -824,44 +1191,246 @@ public final class MainActivity extends Activity {
         startRefresh(true);
     }
 
-    private void startRefresh(boolean preserveScroll) {
-        if (refreshing || loadingCache) return;
+    private void startRefresh(boolean manual) {
+        if (refreshing || loadingCache || changingStorage) return;
+        networkProblem = ScheduleBackground.networkProblem(this);
+        if (!ScheduleBackground.mayUseNetwork(this)) {
+            rerenderData();
+            return;
+        }
         refreshing = true;
+        refreshDetail = "Ищем расписание на сайте колледжа…";
         updateProblem = null;
-        if (preserveScroll) rememberScroll();
-        renderData();
+        if (manual) rememberScroll();
+        renderData(Motion.LOADING);
         network.execute(() -> {
             try {
-                ScheduleRepository.Update update = repository.refresh();
+                ScheduleRepository.Update update = ScheduleBackground.refresh(getApplicationContext(),
+                        repository, this::onRefreshProgress, this::onArchiveProgress,
+                        () -> !Thread.currentThread().isInterrupted(), manual);
                 long checked = repository.lastChecked();
+                long size = readArchiveSize();
                 runOnUiThread(() -> {
                     if (destroyed) return;
                     refreshing = false;
                     lastChecked = checked;
-                    if (!update.complete) updateProblem = "Часть файлов не удалось обновить.";
+                    archiveSize = size;
+                    updateProblem = update.complete ? null : update.problem;
                     failedParsingKey = null;
                     rememberScroll();
                     applyDays(update.days);
-                    renderData();
+                    renderData(Motion.CONTENT);
                 });
-            } catch (Exception failure) {
+                ScheduleBackground.onRefresh(getApplicationContext(), update);
+            } catch (IOException failure) {
+                List<ScheduleRepository.Day> available = null;
+                long bytes = readArchiveSize();
+                try {
+                    available = repository.load();
+                } catch (IOException ignored) {
+                    // Keep the last readable archive on disk errors.
+                }
+                List<ScheduleRepository.Day> updated = available;
                 runOnUiThread(() -> {
                     if (destroyed) return;
                     refreshing = false;
-                    updateProblem = days.isEmpty()
-                            ? "Не удалось получить расписание с сайта колледжа. Попробуйте обновить ещё раз."
-                            : "Сайт недоступен. Показано сохранённое расписание.";
-                    rerenderData();
+                    networkProblem = ScheduleBackground.networkProblem(this);
+                    if (updated != null) {
+                        archiveSize = bytes;
+                        applyDays(updated);
+                    }
+                    updateProblem = describeRefreshFailure(failure);
+                    if (!days.isEmpty()) updateProblem += " Показано сохранённое расписание.";
+                    rememberScroll();
+                    renderData(Motion.STATUS);
                 });
             }
         });
     }
 
+    private static String describeRefreshFailure(IOException failure) {
+        if (failure instanceof java.net.UnknownHostException) return "Не удалось найти адрес сайта колледжа.";
+        if (failure instanceof java.net.SocketTimeoutException) return "Сайт колледжа не ответил вовремя.";
+        if (failure instanceof javax.net.ssl.SSLException) return "Не удалось установить защищённое соединение с сайтом.";
+        String detail = failure.getLocalizedMessage();
+        return detail == null || detail.isEmpty() ? "Не удалось завершить обновление." : detail;
+    }
+
+    private void onArchiveProgress(List<ScheduleRepository.Day> available) {
+        long bytes = readArchiveSize();
+        main.post(() -> {
+            if (destroyed || !refreshing) return;
+            archiveSize = bytes;
+            rememberScroll();
+            applyDays(available);
+            renderStorage(null);
+        });
+    }
+
+    private void onRefreshProgress(String detail) {
+        main.post(() -> {
+            if (destroyed || !refreshing) return;
+            refreshDetail = detail;
+            setText(refreshDetailView, detail);
+        });
+    }
+
+    private void updateNetwork() {
+        if (!visible || destroyed) return;
+        String next = ScheduleBackground.networkProblem(this);
+        if (java.util.Objects.equals(networkProblem, next)) return;
+        networkProblem = next;
+        rerenderData();
+    }
+
+    private long readArchiveSize() {
+        try {
+            return repository.archiveSize();
+        } catch (IOException ignored) {
+            return 0;
+        }
+    }
+
+    private void reloadArchive() {
+        network.execute(() -> {
+            try {
+                List<ScheduleRepository.Day> available = repository.load();
+                long checked = repository.lastChecked();
+                long bytes = readArchiveSize();
+                runOnUiThread(() -> {
+                    if (destroyed || refreshing || changingStorage) return;
+                    boolean needsRender = !sameArchive(available) || bytes != archiveSize || checked != lastChecked;
+                    lastChecked = checked;
+                    archiveSize = bytes;
+                    if (needsRender) {
+                        rememberScroll();
+                        applyDays(available);
+                        renderStorage(null);
+                    }
+                });
+            } catch (IOException ignored) {
+                // Keep the most recent readable archive.
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface StorageAction {
+        void run() throws IOException;
+    }
+
+    private void changeStorage(StorageAction action, String success, boolean archiveChanged) {
+        if (changingStorage) return;
+        changingStorage = true;
+        rememberScroll();
+        storageMessage = "Обрабатываем локальные файлы…";
+        renderStorage(Motion.DELETE);
+        network.execute(() -> {
+            String result;
+            try {
+                action.run();
+                result = success;
+            } catch (IOException failure) {
+                result = "Операция завершилась с ошибкой. Проверьте архив и повторите.";
+            }
+            List<ScheduleRepository.Day> available = null;
+            try {
+                available = repository.load();
+            } catch (IOException failure) {
+                result = "Не удалось прочитать локальный архив.";
+            }
+            List<ScheduleRepository.Day> updated = available;
+            String detail = result;
+            long bytes = readArchiveSize();
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                changingStorage = false;
+                archiveSize = bytes;
+                storageMessage = detail;
+                if (updated != null) applyDays(updated);
+                rememberScroll();
+                renderStorage(Motion.DELETE);
+            });
+            if (archiveChanged) ScheduleBackground.queueReminderRebuild(getApplicationContext());
+        });
+    }
+
+    private void clearTemporaryCache() throws IOException {
+        repository.clearTemporaryCache();
+        extractor.clearTemporaryCache();
+    }
+
+    private void renderStorage(Motion motion) {
+        if (tab == SETTINGS && settingsPage == 4) render(motion);
+        else renderData(motion);
+    }
+
+    private void rebuildReminders() {
+        ScheduleBackground.queueReminderRebuild(this);
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == ScheduleBackground.NOTIFICATION_PERMISSION_REQUEST) {
+            ScheduleBackground.configure(this);
+            rebuildReminders();
+        }
+    }
+
+    private final class RefreshScrollView extends ScrollView {
+        private final int slop = ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
+        private float startX;
+        private float startY;
+        private boolean eligible;
+        private boolean tracking;
+
+        RefreshScrollView() { super(MainActivity.this); }
+
+        @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                startX = event.getX();
+                startY = event.getY();
+                eligible = !canScrollVertically(-1) && !refreshing && !loadingCache;
+                tracking = false;
+            } else if (event.getActionMasked() == MotionEvent.ACTION_MOVE && eligible) {
+                float dy = event.getY() - startY;
+                if (Math.abs(event.getX() - startX) > Math.max(slop, dy)) eligible = false;
+                if (eligible && dy > slop) {
+                    tracking = true;
+                    return true;
+                }
+            } else if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) {
+                eligible = false;
+            }
+            return super.onInterceptTouchEvent(event);
+        }
+
+        // The header's Update button exposes the same action without requiring a swipe.
+        @android.annotation.SuppressLint("ClickableViewAccessibility")
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            if (!tracking && eligible && event.getActionMasked() == MotionEvent.ACTION_MOVE
+                    && event.getY() - startY > slop
+                    && Math.abs(event.getX() - startX) < event.getY() - startY) tracking = true;
+            if (!tracking) {
+                boolean handled = super.onTouchEvent(event);
+                return handled || (eligible && event.getActionMasked() == MotionEvent.ACTION_DOWN);
+            }
+            if (event.getActionMasked() == MotionEvent.ACTION_CANCEL
+                    || event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) tracking = false;
+            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                tracking = false;
+                eligible = false;
+                if (event.getY() - startY >= ui.dp(68)) refresh();
+            }
+            return true;
+        }
+    }
+
     private void syncRefreshAnimation() {
-        if (!refreshing || refreshIcon == null) return;
+        if (!refreshing || refreshIcon == null || ui.duration(1250) == 0) return;
         refreshAnimation = ObjectAnimator.ofFloat(refreshIcon, View.ROTATION, 0f, 360f);
         refreshAnimation.setRepeatCount(ObjectAnimator.INFINITE);
-        refreshAnimation.setDuration(1250);
+        refreshAnimation.setDuration(ui.duration(1250));
         refreshAnimation.setInterpolator(new LinearInterpolator());
         refreshAnimation.start();
     }
@@ -872,8 +1441,22 @@ public final class MainActivity extends Activity {
     }
 
     private void renderData() {
-        if (tab == SETTINGS || (original != null && currentDay() != null)) return;
-        render(false);
+        renderData(null);
+    }
+
+    private void renderData(Motion motion) {
+        ScheduleRepository.Day day = currentDay();
+        if (tab == SETTINGS || (original != null && day != null
+                && ("PDF".equals(originalFormat) ? day.pdf != null : day.png != null))) return;
+        render(motion);
+    }
+
+    private boolean sameArchive(List<ScheduleRepository.Day> newDays) {
+        if (newDays.size() != days.size()) return false;
+        for (int i = 0; i < days.size(); i++) {
+            if (!revision(newDays.get(i)).equals(revision(days.get(i)))) return false;
+        }
+        return true;
     }
 
     private void applyDays(List<ScheduleRepository.Day> available) {
@@ -887,9 +1470,14 @@ public final class MainActivity extends Activity {
                 if (!day.date.isBefore(today) && (closest == null || day.date.isBefore(closest))) closest = day.date;
             }
             LocalDate preferred = closest == null ? latest : closest;
-            if (preferred != null && !preferred.equals(selectedDay)) {
+            if (!java.util.Objects.equals(preferred, selectedDay)) {
                 if (selectedDay != null) scrollPositions[SCHEDULE] = 0;
                 selectedDay = preferred;
+                originalFormat = null;
+                originalViewport = null;
+                originalPage = 0;
+                pickedDate = false;
+                settings.setSelectedDate(null);
             }
         }
         loadTable();
@@ -897,16 +1485,18 @@ public final class MainActivity extends Activity {
 
     private void openDay(LocalDate date) {
         rememberScroll();
+        boolean fromSchedule = tab == SCHEDULE;
         if (!date.equals(selectedDay)) scrollPositions[SCHEDULE] = 0;
         selectedDay = date;
         pickedDate = true;
+        settings.setSelectedDate(date.toString());
         tab = SCHEDULE;
         originalFormat = null;
         originalPage = 0;
         originalViewport = null;
         navigation.select(tab);
         loadTable();
-        render(true);
+        render(fromSchedule ? Motion.DATE : Motion.ARCHIVE);
     }
 
     private ScheduleRepository.Day currentDay() {
@@ -917,27 +1507,7 @@ public final class MainActivity extends Activity {
     }
 
     private String resolvedGroup(ScheduleExtractor.Result data) {
-        if (selectedGroup != null) return selectedGroup;
-        String first = null;
-        int newestYear = -1;
-        for (String group : data.groups.keySet()) {
-            int year = groupYear(group);
-            if (first == null || year > newestYear || (year == newestYear && group.compareTo(first) < 0)) {
-                first = group;
-                newestYear = year;
-            }
-        }
-        return first;
-    }
-
-    private static int groupYear(String group) {
-        int slash = group.lastIndexOf('/');
-        if (slash < 0 || group.length() - slash != 5) return -1;
-        try {
-            return Integer.parseInt(group.substring(slash + 1));
-        } catch (NumberFormatException ignored) {
-            return -1;
-        }
+        return selectedGroup == null ? LessonTimeline.defaultGroup(data.groups.keySet()) : selectedGroup;
     }
 
     private void loadTable() {
@@ -959,6 +1529,7 @@ public final class MainActivity extends Activity {
                 if (ready == null) {
                     failedParsingKey = key;
                 } else {
+                    knownGroups.addAll(ready.groups.keySet());
                     parsed.put(key, ready);
                     if (parsed.size() > 25) parsed.remove(parsed.keySet().iterator().next());
                 }
@@ -969,10 +1540,7 @@ public final class MainActivity extends Activity {
     }
 
     private static String revision(ScheduleRepository.Day day) {
-        return day.date + ":" + signature(day.pdf) + ":" + signature(day.png) + ":" + day.preferPng;
+        return day.date + ":" + day.pdfRevision + ":" + day.pngRevision + ":" + day.preferPng;
     }
 
-    private static String signature(File file) {
-        return file == null ? "-" : file.lastModified() + "@" + file.length();
-    }
 }
