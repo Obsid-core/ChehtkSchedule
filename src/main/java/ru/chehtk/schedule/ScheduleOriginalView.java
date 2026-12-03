@@ -27,29 +27,35 @@ import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 
 final class ScheduleOriginalView extends LinearLayout {
+    private final ScheduleUi ui;
     private final File file;
     private final boolean pdf;
     private final ExecutorService worker;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ZoomPage preview;
+    private final FrameLayout surface;
+    private ZoomPage preview;
+    private ZoomPage outgoingPage;
     private final TextView message;
     private final TextView pageNumber;
     private final LinearLayout pages;
     private final TextView previous;
     private final TextView next;
     private int page;
+    private int pageCount;
     private boolean closed;
     private Bundle initialViewport;
 
     ScheduleOriginalView(ScheduleUi ui, File file, boolean pdf, ExecutorService worker,
                          int initialPage, Bundle initialViewport) {
         super(ui.context);
+        this.ui = ui;
         this.file = file;
         this.pdf = pdf;
         this.worker = worker;
         this.initialViewport = initialViewport;
+        this.page = initialPage;
         setOrientation(VERTICAL);
-        FrameLayout surface = new FrameLayout(ui.context);
+        surface = new FrameLayout(ui.context);
         surface.setBackground(ui.rounded(ui.soft, 23, ui.stroke));
         surface.setClipToOutline(true);
         addView(surface, new LayoutParams(-1, 0, 1));
@@ -89,15 +95,18 @@ final class ScheduleOriginalView extends LinearLayout {
 
     void close() {
         closed = true;
+        clearPageTransition();
+        preview.animate().cancel();
         preview.setPage(null, null);
     }
 
     private void render(int requestedPage) {
-        page = requestedPage;
-        message.setText("Открываем оригинал…");
-        message.setVisibility(VISIBLE);
-        pages.setVisibility(GONE);
-        preview.setPage(null, null);
+        if (pageCount == 0) {
+            message.setText("Открываем оригинал…");
+            message.setVisibility(VISIBLE);
+        }
+        previous.setEnabled(false);
+        next.setEnabled(false);
         worker.execute(() -> {
             Rendered result;
             try {
@@ -117,20 +126,65 @@ final class ScheduleOriginalView extends LinearLayout {
         }
         if (result == null) {
             message.setText("Не удалось открыть оригинал. Обновите расписание и попробуйте ещё раз.");
+            message.setVisibility(VISIBLE);
+            updatePageButtons();
             return;
         }
+        int direction = Integer.signum(result.index - page);
+        boolean firstPage = pageCount == 0;
         page = result.index;
+        pageCount = result.count;
         message.setVisibility(GONE);
-        preview.setPage(result.bitmap, initialViewport);
-        initialViewport = null;
-        if (result.count > 1) {
-            pages.setVisibility(VISIBLE);
-            pageNumber.setText((page + 1) + " из " + result.count);
-            previous.setEnabled(page > 0);
-            previous.setAlpha(page > 0 ? 1f : .45f);
-            next.setEnabled(page + 1 < result.count);
-            next.setAlpha(page + 1 < result.count ? 1f : .45f);
+        if (!firstPage && direction != 0 && surface.getWidth() > 0 && ui.duration(220) > 0) {
+            slidePage(result.bitmap, direction);
+        } else {
+            preview.setPage(result.bitmap, initialViewport);
+            if (firstPage && initialViewport == null) ui.animate(preview, ScheduleUi.Motion.ORIGINAL);
         }
+        initialViewport = null;
+        updatePageButtons();
+    }
+
+    private void updatePageButtons() {
+        if (pageCount <= 1) return;
+        pages.setVisibility(VISIBLE);
+        pageNumber.setText((page + 1) + " из " + pageCount);
+        previous.setEnabled(page > 0);
+        previous.setAlpha(page > 0 ? 1f : .45f);
+        next.setEnabled(page + 1 < pageCount);
+        next.setAlpha(page + 1 < pageCount ? 1f : .45f);
+    }
+
+    private void slidePage(Bitmap bitmap, int direction) {
+        clearPageTransition();
+        long duration = ui.duration(220);
+        float distance = direction * surface.getWidth();
+        ZoomPage departing = preview;
+        departing.animate().cancel();
+        departing.setAlpha(1f);
+        departing.setTranslationX(0f);
+        departing.setTranslationY(0f);
+        departing.setScaleX(1f);
+        departing.setScaleY(1f);
+        surface.removeView(departing);
+        outgoingPage = departing;
+        surface.getOverlay().add(departing);
+        preview = new ZoomPage(ui);
+        preview.setTranslationX(distance);
+        surface.addView(preview, 0, new FrameLayout.LayoutParams(-1, -1));
+        preview.setPage(bitmap, null);
+        preview.animate().translationX(0f).setDuration(duration).setInterpolator(ScheduleUi.EASE).start();
+        departing.animate().translationX(-distance).setDuration(duration).setInterpolator(ScheduleUi.EASE)
+                .withEndAction(this::clearPageTransition).start();
+    }
+
+    private void clearPageTransition() {
+        if (outgoingPage == null) return;
+        ZoomPage departing = outgoingPage;
+        outgoingPage = null;
+        departing.animate().cancel();
+        surface.getOverlay().remove(departing);
+        departing.setPage(null, null);
     }
 
     private static Bitmap decodeImage(File file) throws IOException {

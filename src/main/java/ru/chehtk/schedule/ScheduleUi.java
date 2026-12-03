@@ -174,7 +174,6 @@ final class ScheduleUi {
     }
 
     enum Motion {
-        TAB(235, 0, 6, 1f, .84f),
         SETTINGS(215, 12, 0, 1f, .86f),
         ORIGINAL(240, 0, 8, .985f, .8f),
         DATE(195, 0, 5, 1f, .76f),
@@ -183,7 +182,6 @@ final class ScheduleUi {
         CONTENT(220, 0, 7, 1f, .78f),
         CARD(195, 0, 4, .98f, .83f),
         STATUS(165, 0, 3, 1f, .7f),
-        ARCHIVE(200, 0, 6, 1f, .82f),
         DELETE(175, 0, -4, .99f, .76f),
         TOGGLE(145, 0, 0, .97f, .86f),
         POPUP(205, 0, 8, .975f, .8f);
@@ -210,6 +208,10 @@ final class ScheduleUi {
     }
 
     void animate(View view, Motion motion) {
+        animate(view, motion, 0);
+    }
+
+    void animate(View view, Motion motion, long delay) {
         view.animate().cancel();
         long duration = duration(motion.millis);
         if (duration == 0) {
@@ -228,7 +230,7 @@ final class ScheduleUi {
             view.setScaleY(motion.scale);
         }
         view.animate().alpha(1f).translationX(0f).translationY(0f).scaleX(1f).scaleY(1f)
-                .setDuration(duration).setInterpolator(EASE).start();
+                .setStartDelay(duration(delay)).setDuration(duration).setInterpolator(EASE).start();
     }
 
     Context dialogContext(int theme) {
@@ -412,6 +414,7 @@ final class ScheduleUi {
         private View backdrop;
         private BackdropBlur blur;
         private boolean backdropDirty = true;
+        private boolean backdropFrozen;
         private final ViewTreeObserver.OnScrollChangedListener onBackdropScroll = this::invalidateBackdrop;
         private final ViewTreeObserver.OnGlobalLayoutListener onBackdropLayout = this::invalidateBackdrop;
 
@@ -474,9 +477,15 @@ final class ScheduleUi {
             if (duration == 0) {
                 position = tab;
                 sheen = 1;
+                setElevation(ui.dp(ui.glassEnabled ? 8 : 3));
                 invalidate();
                 return;
             }
+            TextView label = labels[tab];
+            label.setAlpha(0f);
+            label.setTranslationY(ui.dp(3));
+            label.animate().alpha(1f).translationY(0f).setDuration(ui.duration(190))
+                    .setInterpolator(EASE).start();
             float from = position;
             animator = ValueAnimator.ofFloat(0f, 1f);
             animator.setDuration(duration);
@@ -495,8 +504,12 @@ final class ScheduleUi {
                 boolean active = i == selected;
                 buttons[i].setSelected(active);
                 icons[i].color(active ? mix(ui.accent, ui.ink, .24f) : ui.ink);
-                labels[i].setTextColor(ui.ink);
-                labels[i].setVisibility(active ? View.VISIBLE : View.GONE);
+                TextView label = labels[i];
+                label.animate().cancel();
+                label.setAlpha(1f);
+                label.setTranslationY(0f);
+                label.setTextColor(ui.ink);
+                label.setVisibility(active ? View.VISIBLE : View.INVISIBLE);
             }
         }
 
@@ -509,6 +522,12 @@ final class ScheduleUi {
             if (!ui.glassEnabled || Build.VERSION.SDK_INT < 31) return;
             backdropDirty = true;
             invalidate();
+        }
+
+        void setBackdropFrozen(boolean frozen) {
+            if (backdropFrozen == frozen) return;
+            backdropFrozen = frozen;
+            if (!frozen) invalidateBackdrop();
         }
 
         @Override protected void onAttachedToWindow() {
@@ -583,7 +602,7 @@ final class ScheduleUi {
             float top = ui.dp(7);
             float width = normalWidth + 2f * stretch;
             float radius = Math.min(ui.dp(20), capsuleHeight / 2f);
-            if (blurred && stretch > 0) {
+            if (blurred && stretch > 0 && !backdropFrozen) {
                 drawRefractedBackdrop(canvas, left, top, width, radius, stretch);
             }
             shineMatrix.setScale(width / normalWidth, 1);
@@ -614,8 +633,9 @@ final class ScheduleUi {
                     || backdrop == null || !backdrop.isLaidOut()) {
                 return false;
             }
+            if (backdropFrozen && blur == null) return false;
             if (blur == null) blur = new BackdropBlur(ui.dp(BLUR_RADIUS_DP));
-            if (backdropDirty) {
+            if (backdropDirty && !backdropFrozen) {
                 blur.capture(backdrop, this, ui.background);
                 backdropDirty = false;
             }
