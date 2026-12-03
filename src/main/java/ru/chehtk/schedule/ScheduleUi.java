@@ -183,17 +183,17 @@ final class ScheduleUi {
     }
 
     enum Motion {
-        SETTINGS(215, 12, 0, 1f, .86f),
-        ORIGINAL(240, 0, 8, .985f, .8f),
-        DATE(195, 0, 5, 1f, .76f),
-        GROUP(170, 6, 0, 1f, .78f),
-        LOADING(150, 0, -4, .98f, .7f),
-        CONTENT(220, 0, 7, 1f, .78f),
-        CARD(195, 0, 4, .98f, .83f),
-        STATUS(165, 0, 3, 1f, .7f),
+        SETTINGS(190, 0, 0, 1f, .72f),
+        ORIGINAL(220, 0, 0, 1f, .45f),
+        DATE(210, 0, 4, 1f, .38f),
+        GROUP(165, 0, 0, 1f, .45f),
+        LOADING(150, 0, 0, 1f, .55f),
+        CONTENT(190, 0, 0, 1f, .68f),
+        CARD(200, 0, 5, 1f, .58f),
+        STATUS(165, 0, 0, 1f, .6f),
         DELETE(175, 0, -4, .99f, .76f),
-        TOGGLE(145, 0, 0, .97f, .86f),
-        POPUP(205, 0, 8, .975f, .8f);
+        TOGGLE(145, 0, 0, 1f, .86f),
+        POPUP(195, 0, 6, 1f, .7f);
 
         final int millis, x, y;
         final float scale, alpha;

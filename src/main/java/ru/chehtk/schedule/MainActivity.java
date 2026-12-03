@@ -169,8 +169,6 @@ public final class MainActivity extends Activity {
     private ObjectAnimator refreshAnimation;
     private ValueAnimator tabAnimation;
     private View slidingOut;
-    private LinearLayout lessonContent;
-    private FrameLayout lessonSlot;
     private boolean animateNextCards = true;
     private boolean checkingRelease;
     private String releaseStatus;
@@ -348,8 +346,6 @@ public final class MainActivity extends Activity {
             refreshAnimation = null;
             refreshIcon = null;
             refreshDetailView = null;
-            lessonContent = null;
-            lessonSlot = null;
             lessonCards.clear();
             cardDate = null;
             dayStatus = null;
@@ -511,7 +507,6 @@ public final class MainActivity extends Activity {
 
     private void render(Motion motion) {
         boolean changeLessons = tab == SCHEDULE && (motion == Motion.DATE || motion == Motion.GROUP);
-        LinearLayout previousLessons = changeLessons ? lessonContent : null;
         if (tab == SCHEDULE) {
             lessonCards.clear();
             timeline = Collections.emptyList();
@@ -519,8 +514,6 @@ public final class MainActivity extends Activity {
             refreshDetailView = null;
             dayStatus = null;
             countdown = null;
-            lessonSlot = null;
-            lessonContent = null;
             if (original != null) {
                 original.close();
                 original = null;
@@ -551,7 +544,7 @@ public final class MainActivity extends Activity {
             if (tab == SCHEDULE) {
                 addHeader(screen, "Расписание", null, Icon.REFRESH, "Обновить расписание", this::refresh);
                 syncRefreshAnimation();
-                addSchedule(screen, day, previousLessons);
+                addSchedule(screen, day, changeLessons ? motion : null);
             } else if (tab == ARCHIVE) {
                 addHeader(screen, "Архив", null, -1, null, null);
                 addArchive(screen);
@@ -612,7 +605,7 @@ public final class MainActivity extends Activity {
         return button;
     }
 
-    private void addSchedule(LinearLayout screen, ScheduleRepository.Day day, LinearLayout previousLessons) {
+    private void addSchedule(LinearLayout screen, ScheduleRepository.Day day, Motion selectionMotion) {
         FrameLayout sheet = new FrameLayout(this);
         screen.addView(sheet, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout page = scrolling(sheet);
@@ -629,19 +622,16 @@ public final class MainActivity extends Activity {
 
         ScheduleExtractor.Result table = parsed.get(revision(day));
         String group = table == null ? selectedGroup : resolvedGroup(table);
-        page.addView(scheduleControls(day, table, group));
+        page.addView(scheduleControls(day, table, group, selectionMotion));
         dayStatus = ui.text("", 14, ui.ink, true);
         markHeading(dayStatus);
         addWithTop(page, dayStatus, 12);
         setText(dayStatus, dayLabel(day.date, null, ZonedDateTime.now()));
         addWithTop(page, updateStatus(), 9);
         addWithTop(page, originalButton(day), 12);
-        lessonSlot = new FrameLayout(this);
-        page.addView(lessonSlot, new LinearLayout.LayoutParams(-1, -2));
-        lessonContent = column();
-        lessonSlot.addView(lessonContent, new FrameLayout.LayoutParams(-1, -2));
+        LinearLayout lessonContent = column();
+        page.addView(lessonContent, new LinearLayout.LayoutParams(-1, -2));
         addLessons(lessonContent, day, table, group);
-        if (previousLessons != null) transitionLessons(previousLessons);
     }
 
     private void addLessons(LinearLayout page, ScheduleRepository.Day day,
@@ -680,18 +670,20 @@ public final class MainActivity extends Activity {
         showCards(page, day.date, rows);
     }
 
-    private LinearLayout scheduleControls(ScheduleRepository.Day day, ScheduleExtractor.Result table, String group) {
+    private LinearLayout scheduleControls(ScheduleRepository.Day day, ScheduleExtractor.Result table,
+                                          String group, Motion selectionMotion) {
         LinearLayout controls = new LinearLayout(this);
         controls.setBaselineAligned(false);
         String weekday = WEEKDAY.format(day.date);
         String capitalized = weekday.substring(0, 1).toUpperCase(RUSSIAN) + weekday.substring(1);
         String dateTitle = day.date.getYear() == LocalDate.now(COLLEGE_ZONE).getYear()
                 ? DATE.format(day.date) : FULL_DATE.format(day.date);
-        LinearLayout date = selector(capitalized, dateTitle, !days.isEmpty(), this::chooseDate);
+        LinearLayout date = selector(capitalized, dateTitle, !days.isEmpty(), true,
+                selectionMotion == Motion.DATE, this::chooseDate);
         boolean anotherGroupAvailable = table != null && !table.groups.isEmpty()
                 && (table.groups.size() > 1 || (group != null && !table.groups.containsKey(group)));
         LinearLayout groups = selector("Группа", group == null ? "—" : group,
-                anotherGroupAvailable, () -> chooseGroup(table));
+                anotherGroupAvailable, false, selectionMotion == Motion.GROUP, () -> chooseGroup(table));
         if (ui.stackedTable) {
             controls.setOrientation(LinearLayout.VERTICAL);
             controls.addView(date, new LinearLayout.LayoutParams(-1, -2));
@@ -705,7 +697,8 @@ public final class MainActivity extends Activity {
         return controls;
     }
 
-    private LinearLayout selector(String label, String value, boolean selectable, Runnable action) {
+    private LinearLayout selector(String label, String value, boolean selectable, boolean date,
+                                  boolean changed, Runnable action) {
         LinearLayout box = new LinearLayout(this);
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setMinimumHeight(ui.dp(65));
@@ -713,15 +706,32 @@ public final class MainActivity extends Activity {
         box.setBackground(selectable ? ui.clickable(ui.surface, 19, ui.stroke) : ui.rounded(ui.surface, 19, ui.stroke));
         LinearLayout text = column();
         text.addView(ui.text(label, 12, ui.muted, false));
-        TextView selected = ui.text(value, 16, ui.ink, true);
+        TextView selected = ui.text(value, date ? 18 : 16, ui.ink, true);
         selected.setMaxLines(2);
         selected.setEllipsize(TextUtils.TruncateAt.END);
         addWithTop(text, selected, 4);
+        if (changed) ui.animate(selected, date ? Motion.DATE : Motion.GROUP);
+        if (date) {
+            View underline = new View(this);
+            underline.setBackground(ui.rounded(ui.accent, 2, 0));
+            LinearLayout.LayoutParams lineParams = new LinearLayout.LayoutParams(ui.dp(24), ui.dp(2));
+            lineParams.topMargin = ui.dp(4);
+            text.addView(underline, lineParams);
+            long duration = changed ? ui.duration(240) : 0;
+            if (duration > 0) {
+                underline.setScaleX(.3f);
+                underline.animate().scaleX(1f).setDuration(duration)
+                        .setInterpolator(ScheduleUi.EASE).start();
+            }
+        }
         box.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
         if (selectable) {
             box.addView(new Icon(ui, Icon.DOWN, ui.accent), new LinearLayout.LayoutParams(ui.dp(20), ui.dp(23)));
             box.setFocusable(true);
-            box.setOnClickListener(v -> action.run());
+            box.setOnClickListener(v -> {
+                v.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY);
+                action.run();
+            });
             box.setContentDescription(label + ", " + value + ". Выбрать");
         }
         return box;
@@ -806,25 +816,8 @@ public final class MainActivity extends Activity {
         updateTimeline(ZonedDateTime.now(cardZone));
     }
 
-    private void transitionLessons(LinearLayout previous) {
-        long duration = ui.duration(175);
-        if (duration == 0 || !previous.isLaidOut()) return;
-        FrameLayout slot = lessonSlot;
-        LinearLayout incoming = lessonContent;
-        int width = previous.getWidth();
-        int height = previous.getHeight();
-        ((ViewGroup) previous.getParent()).removeView(previous);
-        previous.animate().cancel();
-        previous.setTranslationY(0);
-        previous.layout(0, 0, width, height);
-        slot.getOverlay().add(previous);
-        previous.animate().alpha(0f).translationY(-ui.dp(4)).setDuration(duration)
-                .setInterpolator(ScheduleUi.EASE).withEndAction(() -> slot.getOverlay().remove(previous)).start();
-        ui.animate(incoming, Motion.CONTENT);
-    }
-
     private void animateVisibleCards(LinearLayout page, List<LessonCard> cards, ScrollView viewport) {
-        if (ui.duration(170) == 0) return;
+        if (ui.duration(Motion.CARD.millis) == 0) return;
         ViewTreeObserver observer = page.getViewTreeObserver();
         observer.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
             @Override public boolean onPreDraw() {
@@ -839,7 +832,7 @@ public final class MainActivity extends Activity {
                     card.layout.getLocationOnScreen(location);
                     if (location[1] >= bottom) break;
                     if (location[1] + card.layout.getHeight() <= top) continue;
-                    ui.animate(card.layout, Motion.CARD, 30L * index++);
+                    ui.animate(card.layout, Motion.CARD, 20L * index++);
                     if (index == 4) break;
                 }
                 return true;
@@ -1327,14 +1320,16 @@ public final class MainActivity extends Activity {
         toggle.setThumbTintList(new android.content.res.ColorStateList(
                 new int[][] {new int[] {android.R.attr.state_checked}, new int[0]},
                 new int[] {ui.accent, ui.muted}));
-        toggle.setTrackTintList(android.content.res.ColorStateList.valueOf(ui.stroke));
+        toggle.setTrackTintList(new android.content.res.ColorStateList(
+                new int[][] {new int[] {android.R.attr.state_checked}, new int[0]},
+                new int[] {ui.tint, ui.stroke}));
         toggle.setChecked(settings.get(option));
         toggle.setOnCheckedChangeListener((button, checked) -> {
             settings.set(option, checked);
             if (option == Toggle.GLASS || option == Toggle.COMPACT) {
                 rebuildShell(Motion.TOGGLE);
-            } else {
-                ui.animate(toggle, Motion.TOGGLE);
+            } else if (ui.duration(145) == 0) {
+                toggle.post(toggle::jumpDrawablesToCurrentState);
             }
             if (option == Toggle.BACKGROUND || option == Toggle.WIFI_ONLY
                     || option == Toggle.NOTIFY_CHANGES || option == Toggle.NOTIFY_LESSONS) {

@@ -59,7 +59,7 @@ final class ScheduleOriginalView extends LinearLayout {
         surface.setBackground(ui.rounded(ui.soft, 23, ui.stroke));
         surface.setClipToOutline(true);
         addView(surface, new LayoutParams(-1, 0, 1));
-        preview = new ZoomPage(ui);
+        preview = new ZoomPage(ui, this::swipePage);
         surface.addView(preview, new FrameLayout.LayoutParams(-1, -1));
         message = ui.text("", 15, ui.muted, false);
         message.setGravity(Gravity.CENTER);
@@ -145,6 +145,12 @@ final class ScheduleOriginalView extends LinearLayout {
         updatePageButtons();
     }
 
+    private void swipePage(int direction) {
+        if (closed || outgoingPage != null) return;
+        TextView button = direction > 0 ? next : previous;
+        if (button.isEnabled()) render(page + direction);
+    }
+
     private void updatePageButtons() {
         if (pageCount <= 1) return;
         pages.setVisibility(VISIBLE);
@@ -169,7 +175,7 @@ final class ScheduleOriginalView extends LinearLayout {
         surface.removeView(departing);
         outgoingPage = departing;
         surface.getOverlay().add(departing);
-        preview = new ZoomPage(ui);
+        preview = new ZoomPage(ui, this::swipePage);
         preview.setTranslationX(distance);
         surface.addView(preview, 0, new FrameLayout.LayoutParams(-1, -1));
         preview.setPage(bitmap, null);
@@ -247,6 +253,8 @@ final class ScheduleOriginalView extends LinearLayout {
     private static final class ZoomPage extends View {
         private final ScaleGestureDetector pinch;
         private final GestureDetector drag;
+        private final java.util.function.IntConsumer swipePage;
+        private final int swipeThreshold;
         private final OverScroller scroller;
         private final Paint filter = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF target = new RectF();
@@ -256,10 +264,14 @@ final class ScheduleOriginalView extends LinearLayout {
         private float left;
         private float top;
         private boolean pinching;
+        private float touchStartX;
+        private float touchStartY;
         private Bundle pendingViewport;
 
-        ZoomPage(ScheduleUi ui) {
+        ZoomPage(ScheduleUi ui, java.util.function.IntConsumer swipePage) {
             super(ui.context);
+            this.swipePage = swipePage;
+            swipeThreshold = ui.dp(56);
             setContentDescription("Оригинал расписания. Двойное касание увеличивает изображение.");
             setFocusable(true);
             setOnClickListener(v -> zoomAt(scale > fit * 1.1f ? fit : fit * 2.5f,
@@ -370,9 +382,23 @@ final class ScheduleOriginalView extends LinearLayout {
 
         @Override public boolean onTouchEvent(MotionEvent event) {
             if (bitmap == null) return false;
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) pinching = false;
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                pinching = false;
+                touchStartX = event.getX();
+                touchStartY = event.getY();
+            } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                pinching = true;
+            }
             pinch.onTouchEvent(event);
             drag.onTouchEvent(event);
+            if (action == MotionEvent.ACTION_UP && !pinching && scale <= fit * 1.01f) {
+                float dx = event.getX() - touchStartX;
+                float dy = event.getY() - touchStartY;
+                if (Math.abs(dx) >= swipeThreshold && Math.abs(dx) > 1.5f * Math.abs(dy)) {
+                    swipePage.accept(dx < 0 ? 1 : -1);
+                }
+            }
             return true;
         }
 
