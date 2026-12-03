@@ -51,8 +51,12 @@ enum SchedulePalette {
         int accentGround = dark ? background : 0xffffffff;
         int onAccent = contrast(foreground, accentGround) >= 4.5 ? accentGround : ink;
         int glassSurface = dark ? mix(surface, 0xff000000, .65f) : surface;
+        LessonColors onlineLesson = new LessonColors(dark ? 0xff342649 : 0xfff0e7fb,
+                dark ? 0xffc7a8f5 : 0xff63458f, ink);
+        LessonColors lunch = new LessonColors(dark ? 0xff293a30 : 0xffe6eee4,
+                dark ? 0xffaccbb1 : 0xff3f634a, ink);
         return new Colors(background, surface, soft, mix(surface, ink, dark ? .17f : .15f),
-                ink, muted, foreground, onAccent, tint, warning, error, glassSurface);
+                ink, muted, foreground, onAccent, tint, warning, error, glassSurface, onlineLesson, lunch);
     }
 
     private static int readable(int preferred, int ink, int... backgrounds) {
@@ -96,12 +100,25 @@ enum SchedulePalette {
         return value <= .04045 ? value / 12.92 : Math.pow((value + .055) / 1.055, 2.4);
     }
 
+    static final class LessonColors {
+        final int surface, highlight, accent, muted;
+
+        LessonColors(int surface, int accent, int ink) {
+            this.surface = surface;
+            highlight = mix(surface, accent, .10f);
+            this.accent = readable(accent, ink, surface, highlight);
+            muted = readable(mix(ink, surface, .27f), ink, surface, highlight);
+        }
+    }
+
     static final class Colors {
         final int background, surface, soft, stroke, ink, muted, accent, onAccent, tint, warning, error,
                 glassSurface;
+        final LessonColors onlineLesson, lunch;
 
         Colors(int background, int surface, int soft, int stroke, int ink, int muted, int accent,
-               int onAccent, int tint, int warning, int error, int glassSurface) {
+               int onAccent, int tint, int warning, int error, int glassSurface,
+               LessonColors onlineLesson, LessonColors lunch) {
             this.background = background;
             this.surface = surface;
             this.soft = soft;
@@ -114,6 +131,8 @@ enum SchedulePalette {
             this.warning = warning;
             this.error = error;
             this.glassSurface = glassSurface;
+            this.onlineLesson = onlineLesson;
+            this.lunch = lunch;
         }
     }
 }

@@ -69,6 +69,7 @@ final class ScheduleUi {
     final int stroke;
     final int ink;
     final int muted;
+    final SchedulePalette.LessonColors onlineLesson, lunch;
     final int accent;
     final int onAccent;
     final int tint;
@@ -93,6 +94,8 @@ final class ScheduleUi {
         stroke = colors.stroke;
         ink = colors.ink;
         muted = colors.muted;
+        onlineLesson = colors.onlineLesson;
+        lunch = colors.lunch;
         accent = colors.accent;
         onAccent = colors.onAccent;
         tint = colors.tint;

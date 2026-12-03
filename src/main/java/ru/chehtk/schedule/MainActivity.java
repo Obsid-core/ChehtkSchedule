@@ -849,6 +849,7 @@ public final class MainActivity extends Activity {
 
     private final class LessonCard {
         final LessonTimeline.Entry entry;
+        final SchedulePalette.LessonColors colors;
         final LinearLayout layout = column();
         final TextView label;
         final TextView subject;
@@ -859,6 +860,11 @@ public final class MainActivity extends Activity {
         LessonCard(LessonTimeline.Entry entry) {
             this.entry = entry;
             ScheduleExtractor.Lesson lesson = entry.lesson;
+            colors = switch (lesson.kind) {
+                case ONLINE -> ui.onlineLesson;
+                case LUNCH -> ui.lunch;
+                case REGULAR -> null;
+            };
             int vertical = spacing(13);
             layout.setPadding(ui.dp(15), ui.dp(vertical), ui.dp(15), ui.dp(vertical));
             label = ui.text("", 12, ui.accent, true);
@@ -868,8 +874,8 @@ public final class MainActivity extends Activity {
             subject = ui.text(lesson.subject.isEmpty() ? "Занятие" : lesson.subject, 17, ui.ink, true);
             addWithTop(layout, subject, spacing(4));
             String metadata = lesson.number.isEmpty() ? "" : "Пара " + lesson.number;
-            if (!lesson.room.isEmpty()) metadata += (metadata.isEmpty() ? "" : "  ·  ") + "Ауд. " + lesson.room;
-            detail = ui.text(metadata, 13, ui.muted, false);
+            if (lesson.hasRoomDetails()) metadata += (metadata.isEmpty() ? "" : "  ·  ") + "Ауд. " + lesson.room;
+            detail = ui.text(metadata, 13, colors == null ? ui.muted : colors.muted, false);
             if (!metadata.isEmpty()) addWithTop(layout, detail, spacing(5));
         }
 
@@ -881,8 +887,19 @@ public final class MainActivity extends Activity {
             boolean past = state == LessonTimeline.State.PAST;
             boolean dim = past && settings.dimPast();
             String description = current ? "Сейчас" : next ? "Следующая" : dim ? "Завершено" : "";
+            if (entry.lesson.kind == ScheduleExtractor.Lesson.Kind.ONLINE) {
+                description = description.isEmpty() ? "Онлайн" : "Онлайн · " + description;
+            }
             setText(label, description);
             label.setVisibility(description.isEmpty() ? View.GONE : View.VISIBLE);
+            if (colors != null) {
+                label.setTextColor(colors.accent);
+                time.setTextColor(dim ? colors.muted : colors.accent);
+                subject.setTextColor(dim ? colors.muted : ui.ink);
+                layout.setBackground(ui.rounded(current || next ? colors.highlight : colors.surface,
+                        17, colors.accent));
+                return;
+            }
             label.setTextColor(dim ? ui.muted : ui.accent);
             time.setTextColor(dim ? ui.muted : current || next ? ui.accent : ui.ink);
             subject.setTextColor(dim ? ui.muted : ui.ink);
@@ -1171,7 +1188,7 @@ public final class MainActivity extends Activity {
                 addReleaseCheck(box);
                 addSetting(box, "История изменений", null, () -> showDialog(new AlertDialog.Builder(ui.dialogContext(dialogTheme()))
                         .setTitle("Версия " + BuildConfig.VERSION_NAME)
-                        .setMessage("Свайпы влево и вправо переключают вкладки. При свайпе вниз экран следует за пальцем, а проверка расписания открывается в диалоге на размытом фоне.")
+                        .setMessage("Во всех темах онлайн-пары выделяются фиолетовым, а обед — приглушённым зелёным.")
                         .setPositiveButton("Готово", null).create()));
                 addSetting(box, "Источник расписания", "Сайт ЧХТК", () -> showDialog(
                         new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Источник расписания")

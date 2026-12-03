@@ -55,11 +55,18 @@ public final class ScheduleExtractor {
     }
 
     public static final class Lesson {
+        private static final Pattern ONLINE_MARKER = Pattern.compile(
+                "(?<![\\p{L}\\p{N}\\-])(?:он[ \\p{Pd}]*лайн|on[ \\p{Pd}]*line|дистанционно|дистант|дот)(?![\\p{L}\\p{N}\\-])",
+                Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
+        enum Kind { REGULAR, ONLINE, LUNCH }
+
         public final String number;
         public final String time;
         public final String subject;
         public final String room;
         public final boolean merged;
+        final Kind kind;
 
         Lesson(String number, String time, String subject, String room, boolean merged) {
             this.number = number;
@@ -67,6 +74,16 @@ public final class ScheduleExtractor {
             this.subject = subject;
             this.room = room;
             this.merged = merged;
+            if (merged && "Обед".equalsIgnoreCase(subject)) kind = Kind.LUNCH;
+            else if (!merged && (ONLINE_MARKER.matcher(subject).find() || ONLINE_MARKER.matcher(room).find())) {
+                kind = Kind.ONLINE;
+            } else {
+                kind = Kind.REGULAR;
+            }
+        }
+
+        boolean hasRoomDetails() {
+            return !room.isEmpty() && !ONLINE_MARKER.matcher(room.trim()).matches();
         }
     }
 

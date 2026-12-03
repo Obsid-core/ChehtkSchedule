@@ -6,6 +6,7 @@ import java.util.Arrays;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 public final class SchedulePaletteTest {
@@ -55,6 +56,25 @@ public final class SchedulePaletteTest {
                             SchedulePalette.mix(colors.tint, colors.accent, .10f), 231 / 255f);
                     assertContrast(palette, colors.ink, capsuleEdge, 4.5);
                     assertContrast(palette, selectedIcon, capsuleEdge, 3);
+                }
+            }
+        }
+    }
+
+    @Test public void onlineAndLunchCardsStayDistinctAndReadableInEveryPalette() {
+        for (SchedulePalette palette : SchedulePalette.values()) {
+            for (boolean dark : new boolean[]{true, false}) {
+                SchedulePalette.Colors colors = palette.colors(dark);
+                assertNotEquals(colors.onlineLesson.surface, colors.lunch.surface);
+                for (SchedulePalette.LessonColors lesson : new SchedulePalette.LessonColors[]{
+                        colors.onlineLesson, colors.lunch}) {
+                    for (int fill : new int[]{lesson.surface, lesson.highlight}) {
+                        assertNotEquals(colors.surface, fill);
+                        assertContrast(palette, colors.ink, fill, 4.5);
+                        assertContrast(palette, lesson.accent, fill, 4.5);
+                        assertContrast(palette, lesson.muted, fill, 4.5);
+                    }
+                    assertContrast(palette, lesson.accent, colors.background, 3);
                 }
             }
         }
