@@ -4,6 +4,7 @@ import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -13,10 +14,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.content.res.Configuration;
 import android.graphics.Color;
-import android.graphics.Canvas;
 import android.graphics.Insets;
-import android.graphics.Paint;
-import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -149,6 +147,8 @@ public final class MainActivity extends Activity {
     private int tab;
     private boolean refreshing;
     private boolean pullRefreshing;
+    private Dialog pullDialog;
+    private View pullBackdrop;
     private boolean loadingCache = true;
     private boolean destroyed;
     private long lastChecked;
@@ -158,7 +158,9 @@ public final class MainActivity extends Activity {
     private int originalPage;
     private Bundle originalViewport;
     private ScheduleUi ui;
-    private FrameLayout content;
+    private FrameLayout root;
+    private FrameLayout appSurface;
+    private GestureContent content;
     private ScheduleUi.GlassNavigation navigation;
     private ScrollView scroll;
     private boolean scrollHasData;
@@ -289,6 +291,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         visible = false;
+        if (content != null) content.cancelGesture();
         main.removeCallbacks(clockTick);
         if (watchingNetwork) {
             connectivity.unregisterNetworkCallback(networkCallback);
@@ -309,6 +312,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         destroyed = true;
+        dismissPullDialog();
         finishTabTransition();
         if (refreshAnimation != null) refreshAnimation.cancel();
         if (original != null) original.close();
@@ -333,6 +337,7 @@ public final class MainActivity extends Activity {
 
     private void makeShell() {
         if (content != null) {
+            dismissPullDialog();
             finishTabTransition();
             java.util.Arrays.fill(screens, null);
             java.util.Arrays.fill(tabScrolls, null);
@@ -376,7 +381,10 @@ public final class MainActivity extends Activity {
             decor.setSystemUiVisibility(flags);
         }
 
+        root = new FrameLayout(this);
+        root.setBackgroundColor(ui.background);
         FrameLayout shell = new FrameLayout(this);
+        appSurface = shell;
         shell.setBackgroundColor(ui.background);
         shell.setClipChildren(false);
         shell.setClipToPadding(false);
@@ -390,11 +398,7 @@ public final class MainActivity extends Activity {
             }
             return insets;
         });
-        content = new FrameLayout(this) {
-            @Override public boolean onInterceptTouchEvent(MotionEvent event) {
-                return tabAnimation != null;
-            }
-        };
+        content = new GestureContent();
         shell.addView(content, new FrameLayout.LayoutParams(-1, -1));
         navigation = new ScheduleUi.GlassNavigation(ui, tab, this::switchTab);
         FrameLayout.LayoutParams navParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
@@ -404,8 +408,10 @@ public final class MainActivity extends Activity {
         navigation.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (bottom - top != oldBottom - oldTop) updateNavClearance();
         });
-        setContentView(shell);
+        root.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
         shell.requestApplyInsets();
+        if (pullRefreshing) showPullDialog();
     }
 
     private void switchTab(int nextTab) {
@@ -610,10 +616,6 @@ public final class MainActivity extends Activity {
         FrameLayout sheet = new FrameLayout(this);
         screen.addView(sheet, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout page = scrolling(sheet);
-        RefreshScrollView refreshScroll = (RefreshScrollView) scroll;
-        sheet.addView(refreshScroll.indicator, new FrameLayout.LayoutParams(
-                ui.dp(36), ui.dp(36), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
-        if (pullRefreshing) refreshScroll.showLoading();
         if (day == null) {
             boolean waiting = loadingCache || refreshing;
             String title = waiting ? "Загрузка расписания…"
@@ -730,7 +732,7 @@ public final class MainActivity extends Activity {
         if (networkProblem != null) {
             addWithTop(block, ui.text(networkProblem, 13, ui.warning, true), 4);
         }
-        if (refreshing) {
+        if (refreshing && !pullRefreshing) {
             if (ui.duration(750) > 0) {
                 ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
                 progress.setIndeterminate(true);
@@ -1169,7 +1171,7 @@ public final class MainActivity extends Activity {
                 addReleaseCheck(box);
                 addSetting(box, "История изменений", null, () -> showDialog(new AlertDialog.Builder(ui.dialogContext(dialogTheme()))
                         .setTitle("Версия " + BuildConfig.VERSION_NAME)
-                        .setMessage("Добавлены плавные переходы между вкладками, анимации расписания и просмотрщика PDF, а также проверка обновлений на GitHub.")
+                        .setMessage("Свайпы влево и вправо переключают вкладки. При свайпе вниз экран следует за пальцем, а проверка расписания открывается в диалоге на размытом фоне.")
                         .setPositiveButton("Готово", null).create()));
                 addSetting(box, "Источник расписания", "Сайт ЧХТК", () -> showDialog(
                         new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Источник расписания")
@@ -1414,7 +1416,7 @@ public final class MainActivity extends Activity {
     }
 
     private LinearLayout scrolling(FrameLayout mount) {
-        scroll = tab == SCHEDULE ? new RefreshScrollView() : new ScrollView(this);
+        scroll = new ScrollView(this);
         scroll.setSmoothScrollingEnabled(true);
         scroll.setFillViewport(false);
         scroll.setVerticalScrollBarEnabled(false);
@@ -1481,7 +1483,8 @@ public final class MainActivity extends Activity {
         refreshDetail = "Ищем расписание на сайте колледжа…";
         updateProblem = null;
         if (manual) rememberScroll();
-        renderData(Motion.LOADING);
+        renderData(fromPull ? null : Motion.LOADING);
+        if (fromPull) showPullDialog();
         network.execute(() -> {
             try {
                 ScheduleRepository.Update update = ScheduleBackground.refresh(getApplicationContext(),
@@ -1493,6 +1496,7 @@ public final class MainActivity extends Activity {
                     if (destroyed) return;
                     refreshing = false;
                     pullRefreshing = false;
+                    dismissPullDialog();
                     lastChecked = checked;
                     archiveSize = size;
                     updateProblem = update.complete ? null : update.problem;
@@ -1515,6 +1519,7 @@ public final class MainActivity extends Activity {
                     if (destroyed) return;
                     refreshing = false;
                     pullRefreshing = false;
+                    dismissPullDialog();
                     networkProblem = ScheduleBackground.networkProblem(this);
                     if (updated != null) {
                         archiveSize = bytes;
@@ -1659,114 +1664,152 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private final class RefreshScrollView extends ScrollView {
+    private final class GestureContent extends FrameLayout {
         private final int slop = ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
-        private final PullIndicator indicator = new PullIndicator();
         private float startX;
         private float startY;
-        private boolean eligible;
-        private boolean tracking;
+        private boolean canPage;
+        private boolean canPull;
+        private boolean swipingTab;
+        private boolean pulling;
 
-        RefreshScrollView() { super(MainActivity.this); }
-
-        @Override public boolean onInterceptTouchEvent(MotionEvent event) {
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                startX = event.getX();
-                startY = event.getY();
-                eligible = !canScrollVertically(-1) && !refreshing && !loadingCache && !changingStorage;
-                tracking = false;
-            } else if (event.getActionMasked() == MotionEvent.ACTION_MOVE && eligible) {
-                float dy = event.getY() - startY;
-                if (Math.abs(event.getX() - startX) > Math.max(slop, dy)) eligible = false;
-                if (eligible && dy > slop) {
-                    tracking = true;
-                    indicator.show(dy / ui.dp(68));
-                    return true;
-                }
-            } else if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN) {
-                eligible = false;
-            }
-            return super.onInterceptTouchEvent(event);
+        GestureContent() {
+            super(MainActivity.this);
         }
 
-        // The header's Update button exposes the same action without requiring a swipe.
+        @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    beginGesture(event);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (detectGesture(event)) return true;
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_CANCEL:
+                case MotionEvent.ACTION_UP:
+                    cancelGesture();
+                    break;
+                default:
+                    break;
+            }
+            return tabAnimation != null;
+        }
+
+        // Tab buttons and the Refresh button provide accessible alternatives to the gestures.
         @android.annotation.SuppressLint("ClickableViewAccessibility")
         @Override public boolean onTouchEvent(MotionEvent event) {
-            if (!tracking && eligible && event.getActionMasked() == MotionEvent.ACTION_MOVE
-                    && event.getY() - startY > slop
-                    && Math.abs(event.getX() - startX) < event.getY() - startY) tracking = true;
-            if (!tracking) {
-                boolean handled = super.onTouchEvent(event);
-                return handled || (eligible && event.getActionMasked() == MotionEvent.ACTION_DOWN);
-            }
-            int action = event.getActionMasked();
-            float distance = event.getY() - startY;
-            if (action == MotionEvent.ACTION_MOVE) {
-                indicator.show(distance / ui.dp(68));
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
-                    || action == MotionEvent.ACTION_POINTER_DOWN) {
-                tracking = false;
-                eligible = false;
-                if (action == MotionEvent.ACTION_UP && distance >= ui.dp(68)) startRefresh(true, true);
-                indicator.retract();
+            float dx = event.getRawX() - startX;
+            float dy = event.getRawY() - startY;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    return canPage || canPull || tabAnimation != null;
+                case MotionEvent.ACTION_MOVE:
+                    detectGesture(event);
+                    if (pulling && !refreshing) moveAppSurface(dy);
+                    break;
+                case MotionEvent.ACTION_UP:
+                    boolean refresh = pulling && dy >= ui.dp(68) && Math.abs(dx) < dy;
+                    int direction = dx < 0 ? 1 : -1;
+                    if (getLayoutDirection() == View.LAYOUT_DIRECTION_RTL) direction = -direction;
+                    int next = tab + direction;
+                    boolean changeTab = swipingTab && Math.abs(dx) >= ui.dp(64)
+                            && Math.abs(dx) > Math.abs(dy) && next >= SCHEDULE && next <= SETTINGS;
+                    cancelGesture();
+                    if (refresh) startRefresh(true, true);
+                    if (changeTab) switchTab(next);
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_CANCEL:
+                    cancelGesture();
+                    break;
+                default:
+                    break;
             }
             return true;
         }
 
-        void showLoading() {
-            indicator.show(1f);
-            indicator.progress = 1f;
-            if (ui.duration(750) > 0) {
-                ProgressBar spinner = new ProgressBar(MainActivity.this);
-                spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(ui.accent));
-                FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(ui.dp(24), ui.dp(24), Gravity.CENTER);
-                indicator.spinning = true;
-                indicator.addView(spinner, params);
+        private void beginGesture(MotionEvent event) {
+            cancelGesture();
+            startX = event.getRawX();
+            startY = event.getRawY();
+            canPage = tabAnimation == null && (tab != SCHEDULE || originalFormat == null);
+            canPull = canPage && tab == SCHEDULE && scroll != null && !scroll.canScrollVertically(-1)
+                    && !refreshing && !loadingCache && !changingStorage;
+        }
+
+        private boolean detectGesture(MotionEvent event) {
+            if (pulling || swipingTab) return true;
+            float dx = Math.abs(event.getRawX() - startX);
+            float dy = event.getRawY() - startY;
+            if (dx > slop && dx > 1.2f * Math.abs(dy)) {
+                swipingTab = canPage;
+                canPull = false;
+            } else if (Math.abs(dy) > slop && Math.abs(dy) > 1.2f * dx) {
+                pulling = canPull && dy > 0;
+                canPage = false;
+                canPull = false;
+                if (pulling) moveAppSurface(dy);
             }
+            return pulling || swipingTab;
+        }
+
+        void cancelGesture() {
+            if (pulling) {
+                long duration = ui.duration(180);
+                View surface = appSurface;
+                if (duration == 0) surface.setTranslationY(0);
+                else surface.animate().translationY(0).setDuration(duration)
+                        .setInterpolator(ScheduleUi.EASE).start();
+            }
+            canPage = false;
+            canPull = false;
+            swipingTab = false;
+            pulling = false;
+        }
+
+        private void moveAppSurface(float distance) {
+            appSurface.animate().cancel();
+            float offset = Math.min(ui.dp(40), Math.max(0, distance - slop) * .48f);
+            appSurface.setTranslationY(offset);
         }
     }
 
-    private final class PullIndicator extends FrameLayout {
-        private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF bounds = new RectF();
-        private float progress;
-        private boolean spinning;
+    private void showPullDialog() {
+        Dialog dialog = new Dialog(ui.dialogContext(dialogTheme()));
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        TextView message = ui.text("Проверяется расписание.", 18, ui.ink, true);
+        message.setGravity(Gravity.CENTER);
+        message.setPadding(ui.dp(22), ui.dp(20), ui.dp(22), ui.dp(20));
+        dialog.setContentView(message, new ViewGroup.LayoutParams(-1, -2));
+        pullDialog = dialog;
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnDismissListener(ignored -> {
+            if (pullDialog == dialog) {
+                pullDialog = null;
+                clearPullBackdrop();
+            }
+        });
+        pullBackdrop = ui.blurBehindDialog(root, appSurface);
+        ui.showDialog(dialog);
+        int width = ui.dp(getResources().getConfiguration().screenWidthDp);
+        Window window = dialog.getWindow();
+        if (window != null) window.setLayout(Math.min(ui.dp(320), width - ui.dp(32)), -2);
+    }
 
-        PullIndicator() {
-            super(MainActivity.this);
-            setWillNotDraw(false);
-            setBackground(ui.rounded(ui.surface, 18, ui.stroke));
-            setElevation(ui.dp(3));
-            setVisibility(INVISIBLE);
-            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-            ring.setColor(ui.accent);
-            ring.setStyle(Paint.Style.STROKE);
-            ring.setStrokeWidth(ui.dp(2.5f));
-            ring.setStrokeCap(Paint.Cap.ROUND);
-        }
+    private void dismissPullDialog() {
+        Dialog dialog = pullDialog;
+        pullDialog = null;
+        if (dialog != null) dialog.dismiss();
+        clearPullBackdrop();
+    }
 
-        void show(float fraction) {
-            animate().cancel();
-            progress = Math.max(0f, Math.min(1f, fraction));
-            setTranslationY(ui.dp(-36 + 48 * progress));
-            setAlpha(Math.min(1f, progress * 2f));
-            setVisibility(VISIBLE);
-            invalidate();
-        }
-
-        void retract() {
-            long duration = ui.duration(170);
-            if (duration == 0) setVisibility(INVISIBLE);
-            else animate().translationY(-ui.dp(36)).alpha(0f).setDuration(duration)
-                    .setInterpolator(ScheduleUi.EASE).withEndAction(() -> setVisibility(INVISIBLE)).start();
-        }
-
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            if (spinning || progress == 0f) return;
-            int inset = ui.dp(9);
-            bounds.set(inset, inset, getWidth() - inset, getHeight() - inset);
-            canvas.drawArc(bounds, -90f, 360f * progress, false, ring);
+    private void clearPullBackdrop() {
+        if (appSurface == null) return;
+        ui.clearDialogBlur(appSurface);
+        if (pullBackdrop != null) {
+            root.removeView(pullBackdrop);
+            pullBackdrop = null;
         }
     }
 

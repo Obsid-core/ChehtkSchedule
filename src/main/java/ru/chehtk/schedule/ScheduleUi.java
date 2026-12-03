@@ -7,6 +7,7 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
@@ -23,6 +24,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
+import android.renderscript.Allocation;
+import android.renderscript.Element;
+import android.renderscript.RenderScript;
+import android.renderscript.ScriptIntrinsicBlur;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.ContextThemeWrapper;
@@ -34,6 +39,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -248,6 +254,57 @@ final class ScheduleUi {
         if (window != null) window.setWindowAnimations(0);
         dialog.show();
         styleDialog(dialog);
+    }
+
+    View blurBehindDialog(FrameLayout root, View backdrop) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            int radius = dp(16);
+            backdrop.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP));
+            return null;
+        }
+        if (backdrop.getWidth() == 0 || backdrop.getHeight() == 0) return null;
+        Bitmap blurred = blurSnapshot(backdrop);
+        if (blurred == null) return null;
+        ImageView layer = new ImageView(context);
+        layer.setScaleType(ImageView.ScaleType.FIT_XY);
+        layer.setImageBitmap(blurred);
+        layer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        root.addView(layer, new FrameLayout.LayoutParams(-1, -1));
+        return layer;
+    }
+
+    void clearDialogBlur(View backdrop) {
+        if (Build.VERSION.SDK_INT >= 31) backdrop.setRenderEffect(null);
+    }
+
+    @SuppressWarnings("deprecation") // Android 8–11 lack RenderEffect.
+    private Bitmap blurSnapshot(View backdrop) {
+        float sample = Math.max(4, dp(4));
+        int width = Math.max(1, Math.round(backdrop.getWidth() / sample));
+        int height = Math.max(1, Math.round(backdrop.getHeight() / sample));
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.scale((float) width / backdrop.getWidth(), (float) height / backdrop.getHeight());
+        backdrop.draw(canvas);
+
+        RenderScript script = null;
+        try {
+            script = RenderScript.createMultiContext(context, RenderScript.ContextType.NORMAL,
+                    RenderScript.CREATE_FLAG_NONE, context.getApplicationInfo().targetSdkVersion);
+            Allocation input = Allocation.createFromBitmap(script, bitmap);
+            Allocation output = Allocation.createTyped(script, input.getType());
+            ScriptIntrinsicBlur blur = ScriptIntrinsicBlur.create(script, Element.U8_4(script));
+            blur.setRadius(4f);
+            blur.setInput(input);
+            blur.forEach(output);
+            output.copyTo(bitmap);
+            return bitmap;
+        } catch (RuntimeException unavailable) {
+            bitmap.recycle();
+            return null;
+        } finally {
+            if (script != null) script.destroy();
+        }
     }
 
     void styleDialog(Dialog dialog) {
