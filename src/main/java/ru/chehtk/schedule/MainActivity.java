@@ -110,7 +110,8 @@ public final class MainActivity extends Activity {
     private long archiveSize;
     private String storageMessage;
     private boolean changingStorage;
-    private String refreshDetail;
+    private RefreshRequest refreshRequest;
+    private NeuralRefreshOverlay refreshOverlay;
     private TextView dayStatus;
     private TextView countdown;
     private LocalDate cardDate;
@@ -153,6 +154,8 @@ public final class MainActivity extends Activity {
     private long lastChecked;
     private String updateProblem;
     private String failedParsingKey;
+    private String pendingRefreshRevision;
+    private ScheduleExtractor.Result previousRefreshTable;
     private String originalFormat;
     private int originalPage;
     private Bundle originalViewport;
@@ -166,7 +169,9 @@ public final class MainActivity extends Activity {
     private ScheduleOriginalView original;
     private ValueAnimator tabAnimation;
     private View slidingOut;
-    private View outgoingSettingsPage;
+    private SettingsContainerTransform settingsTransform;
+    private ScrollView transformingSettingsList;
+    private final View[] settingsRows = new View[SETTINGS_PAGES.length];
     private boolean animateNextCards = true;
     private boolean checkingRelease;
     private String releaseStatus;
@@ -292,6 +297,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStop() {
         visible = false;
+        cancelManualRefresh();
         syncScheduleSearchDialog();
         if (content != null) content.cancelGesture();
         main.removeCallbacks(clockTick);
@@ -314,6 +320,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         destroyed = true;
+        cancelManualRefresh();
         syncScheduleSearchDialog();
         finishTabTransition();
         if (original != null) original.close();
@@ -325,7 +332,9 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (tab == SCHEDULE && originalFormat != null) {
+        if (refreshOverlay != null) {
+            refreshOverlay.cancel();
+        } else if (tab == SCHEDULE && originalFormat != null) {
             leaveOriginal();
         } else if (tab == SETTINGS && settingsPage >= 0) {
             openSettingsPage(-1);
@@ -338,6 +347,7 @@ public final class MainActivity extends Activity {
 
     private void makeShell() {
         if (content != null) {
+            cancelManualRefresh();
             if (searchDialog != null) searchDialog.dismiss();
             searchDialog = null;
             finishTabTransition();
@@ -404,6 +414,8 @@ public final class MainActivity extends Activity {
             return insets;
         });
         content = new GestureContent();
+        settingsTransform = new SettingsContainerTransform(content, ui);
+        java.util.Arrays.fill(settingsRows, null);
         shell.addView(content, new FrameLayout.LayoutParams(-1, -1));
         navigation = new ScheduleUi.GlassNavigation(ui, tab, this::switchTab);
         FrameLayout.LayoutParams navParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
@@ -428,7 +440,8 @@ public final class MainActivity extends Activity {
 
     private void showTab(int nextTab, Motion motion) {
         rememberScroll();
-        if (outgoingSettingsPage != null) finishTabTransition();
+        if (settingsTransform.isRunning()) settingsTransform.finish();
+        if (refreshOverlay != null) cancelManualRefresh();
         int previous = tab;
         View outgoing = screens[previous];
         tab = nextTab;
@@ -490,10 +503,7 @@ public final class MainActivity extends Activity {
     private void finishTabTransition() {
         ValueAnimator running = tabAnimation;
         tabAnimation = null;
-        if (outgoingSettingsPage != null) {
-            content.removeView(outgoingSettingsPage);
-            outgoingSettingsPage = null;
-        }
+        if (settingsTransform != null) settingsTransform.finish();
         slidingOut = null;
         if (running != null) running.cancel();
         for (int i = 0; i < screens.length; i++) {
@@ -520,6 +530,7 @@ public final class MainActivity extends Activity {
     }
 
     private void render(Motion motion) {
+        if (tab == SETTINGS && settingsTransform.isRunning()) settingsTransform.finish();
         boolean changeLessons = tab == SCHEDULE && (motion == Motion.DATE || motion == Motion.GROUP);
         if (tab == SCHEDULE) {
             lessonCards.clear();
@@ -632,6 +643,7 @@ public final class MainActivity extends Activity {
         }
 
         ScheduleExtractor.Result table = parsed.get(revision(day));
+        if (table == null && revision(day).equals(pendingRefreshRevision)) table = previousRefreshTable;
         String group = table == null ? selectedGroup : resolvedGroup(table);
         page.addView(scheduleControls(day, table, group, selectionMotion));
         dayStatus = ui.text("", 14, ui.ink, true);
@@ -1208,14 +1220,31 @@ public final class MainActivity extends Activity {
     }
 
     private void openSettingsPage(int page) {
-        rememberScroll();
+        if (tab != SETTINGS || page == settingsPage) return;
+        if (page < 0 && settingsTransform.isOpening()) {
+            settingsPage = -1;
+            settingsPageScroll = 0;
+            screens[SETTINGS] = (LinearLayout) settingsTransform.listView();
+            scroll = tabScrolls[SETTINGS] = transformingSettingsList;
+            scrollHasData = tabHasData[SETTINGS] = true;
+            settingsTransform.reverseOpening();
+            return;
+        }
         finishTabTransition();
-        outgoingSettingsPage = screens[SETTINGS];
+        rememberScroll();
+        int section = page < 0 ? settingsPage : page;
+        View outgoing = screens[SETTINGS];
+        transformingSettingsList = page >= 0 ? scroll : null;
         screens[SETTINGS] = null;
         settingsPage = page;
         settingsPageScroll = 0;
         render(null);
-        slideTabs(outgoingSettingsPage, page < 0 ? -1 : 1);
+        navigation.setBackdropFrozen(true);
+        settingsTransform.start(outgoing, screens[SETTINGS], settingsRows[section], page >= 0,
+                () -> {
+                    transformingSettingsList = null;
+                    navigation.setBackdropFrozen(false);
+                });
     }
 
     private void addSettings(LinearLayout screen) {
@@ -1271,8 +1300,8 @@ public final class MainActivity extends Activity {
                 addReleaseCheck(box);
                 addSetting(box, "История изменений", null, () -> showDialog(new AlertDialog.Builder(ui.dialogContext(dialogTheme()))
                         .setTitle("Версия " + BuildConfig.VERSION_NAME)
-                        .setMessage("Обновлены анимации поиска и настроек. Кнопку обновления можно скрыть. "
-                                + "В карточках пар можно записывать домашние задания.")
+                        .setMessage("Подразделы настроек раскрываются из выбранной строки. "
+                                + "Ручная проверка расписания показывает результат и позволяет повторить запрос при ошибке.")
                         .setPositiveButton("Готово", null).create()));
                 addSetting(box, "Источник расписания", "Сайт ЧХТК", () -> showDialog(
                         new AlertDialog.Builder(ui.dialogContext(dialogTheme())).setTitle("Источник расписания")
@@ -1281,7 +1310,7 @@ public final class MainActivity extends Activity {
             default:
                 for (int i = 0; i < SETTINGS_PAGES.length; i++) {
                     int page = i;
-                    addSetting(box, SETTINGS_PAGES[i], null, () -> openSettingsPage(page));
+                    settingsRows[i] = addSetting(box, SETTINGS_PAGES[i], null, () -> openSettingsPage(page));
                 }
                 break;
         }
@@ -1392,11 +1421,12 @@ public final class MainActivity extends Activity {
         showDialog(dialog);
     }
 
-    private void addSetting(LinearLayout box, String label, String value, Runnable action) {
+    private View addSetting(LinearLayout box, String label, String value, Runnable action) {
         String text = value == null ? label : label + "\n" + value;
         View row = settingRow(text, false, 0, action);
         if (changingStorage && settingsPage == 4) row.setEnabled(false);
         addWithTop(box, row, box.getChildCount() == 0 ? 0 : spacing(7));
+        return row;
     }
 
     private void addToggle(LinearLayout box, String label, Toggle option) {
@@ -1484,7 +1514,7 @@ public final class MainActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setMinimumHeight(ui.dp(49));
         row.setPadding(ui.dp(13), ui.dp(5), ui.dp(12), ui.dp(5));
-        row.setBackground(ui.clickable(selected ? ui.tint : ui.surface, 15, ui.stroke));
+        row.setBackground(ui.clickable(selected ? ui.tint : ui.surface, LiquidMotion.SETTINGS_ROW_RADIUS_DP, ui.stroke));
         row.setFocusable(true);
         row.setSelected(selected);
         row.setOnClickListener(v -> action.run());
@@ -1570,59 +1600,160 @@ public final class MainActivity extends Activity {
 
     private void startRefresh(boolean manual) {
         if (refreshing || loadingCache || changingStorage) return;
+        if (manual) {
+            rememberScroll();
+            if (refreshOverlay == null) {
+                if (searchDialog != null) searchDialog.dismiss();
+                searchDialog = null;
+                refreshOverlay = new NeuralRefreshOverlay(ui, appSurface, () -> startRefresh(true),
+                        this::cancelRefreshRequest, this::onRefreshOverlayClosed);
+                root.addView(refreshOverlay, new FrameLayout.LayoutParams(-1, -1));
+            }
+            if (!refreshOverlay.start()) return;
+        }
         networkProblem = ScheduleBackground.networkProblem(this);
         if (!ScheduleBackground.mayUseNetwork(this)) {
+            if (manual) refreshOverlay.error(networkProblem == null
+                    ? "Не удалось подключиться к сайту колледжа." : networkProblem);
             rerenderData();
             return;
         }
+
+        RefreshRequest request = new RefreshRequest(manual);
+        refreshRequest = request;
         refreshing = true;
-        refreshDetail = "Ищем расписание на сайте колледжа…";
         updateProblem = null;
-        if (manual) rememberScroll();
-        renderData();
-        network.execute(() -> {
+        if (!manual) renderData();
+        network.execute(() -> runRefresh(request));
+    }
+
+    private void runRefresh(RefreshRequest request) {
+        ScheduleRepository.Update update = null;
+        IOException failure = null;
+        List<ScheduleRepository.Day> available = null;
+        request.begin();
+        try {
+            update = ScheduleBackground.refresh(getApplicationContext(), repository, detail -> {},
+                    days -> { if (!request.manual) onArchiveProgress(request, days); },
+                    request::isAllowed, request.manual);
+            available = update.days;
+            if (request.isAllowed()) ScheduleBackground.onRefresh(getApplicationContext(), update);
+        } catch (IOException interruptedOrFailed) {
+            failure = interruptedOrFailed;
+        } finally {
+            request.end();
+        }
+        if (available == null) {
             try {
-                ScheduleRepository.Update update = ScheduleBackground.refresh(getApplicationContext(),
-                        repository, this::onRefreshProgress, this::onArchiveProgress,
-                        () -> !Thread.currentThread().isInterrupted(), manual);
-                long checked = repository.lastChecked();
-                long size = readArchiveSize();
-                runOnUiThread(() -> {
-                    if (destroyed) return;
-                    refreshing = false;
-                    lastChecked = checked;
-                    archiveSize = size;
-                    updateProblem = update.complete ? null : update.problem;
-                    failedParsingKey = null;
-                    rememberScroll();
-                    applyDays(update.days);
-                    renderData(Motion.CONTENT);
-                });
-                ScheduleBackground.onRefresh(getApplicationContext(), update);
-            } catch (IOException failure) {
-                List<ScheduleRepository.Day> available = null;
-                long bytes = readArchiveSize();
-                try {
-                    available = repository.load();
-                } catch (IOException ignored) {
-                    // Keep the last readable archive on disk errors.
-                }
-                List<ScheduleRepository.Day> updated = available;
-                runOnUiThread(() -> {
-                    if (destroyed) return;
-                    refreshing = false;
-                    networkProblem = ScheduleBackground.networkProblem(this);
-                    if (updated != null) {
-                        archiveSize = bytes;
-                        applyDays(updated);
-                    }
-                    updateProblem = describeRefreshFailure(failure);
-                    if (!days.isEmpty()) updateProblem += " Показано сохранённое расписание.";
-                    rememberScroll();
-                    renderData(Motion.STATUS);
-                });
+                available = repository.load();
+            } catch (IOException ignored) {
+                // Keep the last readable archive on disk errors.
             }
-        });
+        }
+        long checked = repository.lastChecked();
+        long bytes = readArchiveSize();
+        ScheduleRepository.Update result = update;
+        IOException problem = failure;
+        List<ScheduleRepository.Day> archive = available;
+        main.post(() -> finishRefresh(request, result, problem, archive, checked, bytes));
+    }
+
+    private void finishRefresh(RefreshRequest request, ScheduleRepository.Update update, IOException failure,
+                               List<ScheduleRepository.Day> archive, long checked, long bytes) {
+        if (destroyed || refreshRequest != request) return;
+        refreshRequest = null;
+        refreshing = false;
+        rememberScroll();
+        lastChecked = checked;
+        archiveSize = bytes;
+        boolean changed = (archive != null && !sameArchive(archive))
+                || (update != null && !update.changedDates.isEmpty());
+        if (failure != null && !request.cancelled) {
+            networkProblem = ScheduleBackground.networkProblem(this);
+            updateProblem = describeRefreshFailure(failure);
+            if ((archive != null && !archive.isEmpty()) || !days.isEmpty()) {
+                updateProblem += " Показано сохранённое расписание.";
+            }
+        } else {
+            updateProblem = request.cancelled || update == null || update.complete ? null : update.problem;
+        }
+        if (update != null) failedParsingKey = null;
+        if (archive != null) {
+            if (request.manual) keepTableWhileParsing(archive);
+            applyDays(archive, request.manual);
+        }
+        if (request.manual) {
+            animateNextCards = false;
+            if (!request.cancelled && refreshOverlay != null) {
+                if (failure != null || update == null || !update.complete) {
+                    refreshOverlay.error(updateProblem == null ? "Не удалось завершить проверку." : updateProblem);
+                } else {
+                    refreshOverlay.complete(changed);
+                }
+            }
+        }
+        renderData(request.manual ? null : failure == null ? Motion.CONTENT : Motion.STATUS);
+    }
+
+    private void keepTableWhileParsing(List<ScheduleRepository.Day> archive) {
+        ScheduleRepository.Day current = currentDay();
+        if (current == null) return;
+        String oldRevision = revision(current);
+        ScheduleExtractor.Result currentTable = parsed.get(oldRevision);
+        if (currentTable == null && oldRevision.equals(pendingRefreshRevision)) {
+            currentTable = previousRefreshTable;
+        }
+        if (currentTable == null) return;
+        for (ScheduleRepository.Day day : archive) {
+            if (!day.date.equals(current.date)) continue;
+            String incoming = revision(day);
+            if (!incoming.equals(oldRevision) && !parsed.containsKey(incoming)) {
+                previousRefreshTable = currentTable;
+                pendingRefreshRevision = incoming;
+            }
+            return;
+        }
+    }
+
+    private void cancelRefreshRequest() {
+        if (refreshRequest != null && refreshRequest.manual) refreshRequest.cancel();
+    }
+
+    private void onRefreshOverlayClosed() {
+        refreshOverlay = null;
+        syncScheduleSearchDialog();
+    }
+
+    private void cancelManualRefresh() {
+        if (refreshOverlay != null) refreshOverlay.closeImmediately();
+        else cancelRefreshRequest();
+    }
+
+    private static final class RefreshRequest {
+        final boolean manual;
+        volatile boolean cancelled;
+        private Thread worker;
+
+        RefreshRequest(boolean manual) { this.manual = manual; }
+
+        synchronized void begin() {
+            worker = Thread.currentThread();
+        }
+
+        boolean isAllowed() {
+            return !cancelled && !Thread.currentThread().isInterrupted();
+        }
+
+        synchronized void cancel() {
+            cancelled = true;
+            if (worker != null) worker.interrupt();
+        }
+
+        synchronized void end() {
+            worker = null;
+            // Keep the shared executor free to read any files already saved to the archive.
+            if (cancelled) Thread.interrupted();
+        }
     }
 
     private static String describeRefreshFailure(IOException failure) {
@@ -1633,22 +1764,14 @@ public final class MainActivity extends Activity {
         return detail == null || detail.isEmpty() ? "Не удалось завершить обновление." : detail;
     }
 
-    private void onArchiveProgress(List<ScheduleRepository.Day> available) {
+    private void onArchiveProgress(RefreshRequest request, List<ScheduleRepository.Day> available) {
         long bytes = readArchiveSize();
         main.post(() -> {
-            if (destroyed || !refreshing) return;
+            if (destroyed || refreshRequest != request || request.cancelled) return;
             archiveSize = bytes;
             rememberScroll();
             applyDays(available);
             renderStorage(null);
-        });
-    }
-
-    private void onRefreshProgress(String detail) {
-        main.post(() -> {
-            if (destroyed || !refreshing) return;
-            refreshDetail = detail;
-            if (searchDialog != null) searchDialog.setDetail(detail);
         });
     }
 
@@ -1784,7 +1907,7 @@ public final class MainActivity extends Activity {
                 default:
                     break;
             }
-            return tabAnimation != null;
+            return tabAnimation != null || settingsTransform.isRunning();
         }
 
         // Tab buttons and the Refresh button provide accessible alternatives to the gestures.
@@ -1794,7 +1917,7 @@ public final class MainActivity extends Activity {
             float dy = event.getRawY() - startY;
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    return canPage || canPull || tabAnimation != null;
+                    return canPage || canPull || tabAnimation != null || settingsTransform.isRunning();
                 case MotionEvent.ACTION_MOVE:
                     detectGesture(event);
                     if (pulling && !refreshing) moveAppSurface(dy);
@@ -1824,7 +1947,8 @@ public final class MainActivity extends Activity {
             cancelGesture();
             startX = event.getRawX();
             startY = event.getRawY();
-            canPage = tabAnimation == null && (tab != SCHEDULE || originalFormat == null);
+            canPage = tabAnimation == null && !settingsTransform.isRunning()
+                    && (tab != SCHEDULE || originalFormat == null);
             canPull = canPage && tab == SCHEDULE && scroll != null && !scroll.canScrollVertically(-1)
                     && !refreshing && !loadingCache && !changingStorage;
         }
@@ -1868,15 +1992,13 @@ public final class MainActivity extends Activity {
 
     private void syncScheduleSearchDialog() {
         String detail = null;
-        if (visible && !destroyed) {
-            if (refreshing) {
-                detail = refreshDetail;
-            } else if (tab == SCHEDULE && originalFormat == null) {
-                ScheduleRepository.Day day = currentDay();
-                if (loadingCache) detail = "Читаем локальный архив…";
-                else if (day != null && pendingParsing.contains(revision(day))) {
-                    detail = "Обрабатываем сохранённое расписание…";
-                }
+        if (visible && !destroyed && refreshOverlay == null && !refreshing
+                && tab == SCHEDULE && originalFormat == null) {
+            ScheduleRepository.Day day = currentDay();
+            if (loadingCache) detail = "Читаем локальный архив…";
+            else if (day != null && !revision(day).equals(pendingRefreshRevision)
+                    && pendingParsing.contains(revision(day))) {
+                detail = "Обрабатываем сохранённое расписание…";
             }
         }
 
@@ -1918,8 +2040,12 @@ public final class MainActivity extends Activity {
     }
 
     private void applyDays(List<ScheduleRepository.Day> available) {
+        applyDays(available, false);
+    }
+
+    private void applyDays(List<ScheduleRepository.Day> available, boolean keepDate) {
         days = available;
-        if (currentDay() == null || (!pickedDate && originalFormat == null)) {
+        if (currentDay() == null || (!keepDate && !pickedDate && originalFormat == null)) {
             LocalDate today = LocalDate.now(COLLEGE_ZONE);
             LocalDate closest = null;
             LocalDate latest = null;
@@ -1989,6 +2115,10 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (destroyed) return;
                 pendingParsing.remove(key);
+                if (key.equals(pendingRefreshRevision)) {
+                    pendingRefreshRevision = null;
+                    previousRefreshTable = null;
+                }
                 if (ready == null) {
                     failedParsingKey = key;
                 } else {
