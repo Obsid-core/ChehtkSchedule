@@ -51,6 +51,7 @@ final class AppSettings {
         COUNTDOWN("countdown", true),
         DIM_PAST("dim_past", true),
         HIGHLIGHT_NEXT("highlight_next", true),
+        REFRESH_BUTTON("refresh_button", true),
         NOTIFY_CHANGES("notify_changes", false),
         NOTIFY_LESSONS("notify_lessons", false),
         BACKGROUND("background", true),
