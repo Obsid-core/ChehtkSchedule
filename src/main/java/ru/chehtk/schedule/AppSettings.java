@@ -22,7 +22,7 @@ final class AppSettings {
 
     enum NumberOption {
         MODE("mode", 2, 0, 2),
-        PALETTE("palette", SchedulePalette.MIDNIGHT_INDEX, 0, SchedulePalette.values().length - 1),
+        PALETTE("palette", SchedulePalette.AMOLED_INDEX, 0, SchedulePalette.values().length - 1),
         TEXT("text_scale", 100, 85, 130),
         SPEED("animation_scale", 100, 0, 150),
         REMINDER("reminder_minutes", 15, 5, 60),
@@ -47,6 +47,7 @@ final class AppSettings {
 
     enum Toggle {
         COMPACT("compact", false),
+        HAPTICS("haptics", true),
         GLASS("glass", true),
         COUNTDOWN("countdown", true),
         DIM_PAST("dim_past", true),
@@ -88,7 +89,7 @@ final class AppSettings {
     String group() { return values.getString("group", null); }
     void setGroup(String group) { values.edit().putString("group", group).apply(); }
 
-    int mode() { return get(NumberOption.MODE); }
+    int mode() { return get(NumberOption.MODE) == 1 ? 1 : 2; }
     int palette() { return get(NumberOption.PALETTE); }
     boolean compact() { return get(Toggle.COMPACT); }
     int textScale() { return get(NumberOption.TEXT); }

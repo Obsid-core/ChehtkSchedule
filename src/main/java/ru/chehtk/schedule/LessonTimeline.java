@@ -34,6 +34,13 @@ final class LessonTimeline {
         boolean current(ZonedDateTime now) {
             return start != null && end != null && !now.isBefore(start) && now.isBefore(end);
         }
+
+        boolean finishedBreak(ZonedDateTime now) {
+            boolean isBreak = lesson.kind == ScheduleExtractor.Lesson.Kind.LUNCH
+                    || (lesson.merged && lesson.subject.regionMatches(true, 0, "Перерыв", 0, 7));
+            return isBreak && start != null && end != null && end.isAfter(start)
+                    && !now.isBefore(end);
+        }
     }
 
     final List<Entry> entries;

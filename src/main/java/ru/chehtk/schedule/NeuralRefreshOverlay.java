@@ -1,9 +1,6 @@
 package ru.chehtk.schedule;
 
 import android.annotation.SuppressLint;
-import android.content.Context;
-import android.graphics.RenderEffect;
-import android.graphics.Shader;
 import android.os.Build;
 import android.os.SystemClock;
 import android.view.Choreographer;
@@ -11,12 +8,9 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-
-import java.util.function.Consumer;
 
 import static ru.chehtk.schedule.LiquidMotion.clamp;
 import static ru.chehtk.schedule.LiquidMotion.lerp;
@@ -31,16 +25,17 @@ final class NeuralRefreshOverlay extends FrameLayout {
     private final ViewGroup backdrop;
     private final NeuralRefreshScene scene;
     private final LinearLayout status;
-    private final TextView message, retry, dismiss;
+    private final TextView[] messages = new TextView[2];
+    private final TextView retry, dismiss;
+    private int shownMessage;
     private final Runnable onRetry, onCancel, onClosed;
     private final Runnable resultTimeout = this::exit;
     private final Choreographer.FrameCallback frame = ignored -> drawFrame();
     private final long enterMs, exitMs, collapseMs, spawnMs, pulseMs, errorMs;
     private final boolean motion;
-    private final boolean glass;
+    private final RefreshBackdrop glassBackdrop;
     private int backdropAccessibility, backdropFocusability;
     private View previousFocus;
-    private BackdropBlur blur;
     private boolean frameQueued;
     private State state = State.IDLE;
     private long started, phaseStart;
@@ -62,7 +57,8 @@ final class NeuralRefreshOverlay extends FrameLayout {
         pulseMs = ui.duration(LiquidMotion.ORB_PULSE_MS);
         errorMs = ui.duration(LiquidMotion.ERROR_SETTLE_MS);
         motion = enterMs > 0;
-        glass = ui.glassEnabled;
+        glassBackdrop = new RefreshBackdrop(ui, backdrop, ui.glassEnabled);
+        addView(glassBackdrop.view(), new LayoutParams(-1, -1));
         setClickable(true);
         setFocusableInTouchMode(true);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
@@ -75,20 +71,28 @@ final class NeuralRefreshOverlay extends FrameLayout {
         status.setGravity(Gravity.CENTER_HORIZONTAL);
         int gutter = ui.dp(22);
         status.setPadding(gutter, 0, gutter, 0);
-        message = ui.text(CHECKING_TEXT, 18, ui.ink, true);
-        message.setGravity(Gravity.CENTER);
-        message.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
-        status.addView(message, new LinearLayout.LayoutParams(-1, -2));
+        FrameLayout textLayer = new FrameLayout(ui.context);
+        for (int i = 0; i < messages.length; i++) {
+            TextView label = ui.text("", 18, ui.ink, true);
+            label.setGravity(Gravity.CENTER);
+            label.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            label.setVisibility(i == 0 ? VISIBLE : GONE);
+            messages[i] = label;
+            textLayer.addView(label, new LayoutParams(-1, -2, Gravity.CENTER));
+        }
+        status.addView(textLayer, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout actions = new LinearLayout(ui.context);
         actions.setGravity(Gravity.CENTER);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
+        boolean stackActions = Bento.stack(ui, 325);
+        actions.setOrientation(stackActions ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         retry = ui.button("Повторить", true, onRetry);
         retry.setVisibility(GONE);
         dismiss = ui.button("Отменить", false, this::cancel);
         actions.addView(retry, new LinearLayout.LayoutParams(-2, -2));
         LinearLayout.LayoutParams dismissParams = new LinearLayout.LayoutParams(-2, -2);
-        dismissParams.setMarginStart(ui.dp(8));
+        if (stackActions) dismissParams.topMargin = ui.dp(4);
+        else dismissParams.setMarginStart(ui.dp(8));
         actions.addView(dismiss, dismissParams);
         LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(-1, -2);
         actionsParams.topMargin = ui.dp(8);
@@ -104,16 +108,13 @@ final class NeuralRefreshOverlay extends FrameLayout {
         previousFocus = backdrop.findFocus();
         backdrop.setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
         requestFocus();
-        if (Build.VERSION.SDK_INT >= 31 && glass && backdrop.isHardwareAccelerated()) {
-            blur = new BackdropBlur(backdrop, ui.dp(LiquidMotion.BLUR_INTENSITY_DP)
-                    * LiquidMotion.BLUR_RENDER_EFFECT_FACTOR);
-        }
+        glassBackdrop.attach();
     }
 
     @Override protected void onDetachedFromWindow() {
         stopFrames();
-        if (blur != null) blur.close();
-        blur = null;
+        glassBackdrop.detach();
+        for (TextView label : messages) label.animate().cancel();
         enterState(State.IDLE);
         backdrop.setImportantForAccessibility(backdropAccessibility);
         backdrop.setDescendantFocusability(backdropFocusability);
@@ -145,9 +146,10 @@ final class NeuralRefreshOverlay extends FrameLayout {
         started = SystemClock.uptimeMillis();
         fromPresence = presence;
         spawn = collapse = pulse = quiet = 0f;
+        if (!motion) spawn = 1f;
         scene.reset();
         enterState(motion ? State.ENTERING : State.CHECKING);
-        showStatus(CHECKING_TEXT, false, "Отменить");
+        showStatus(CHECKING_TEXT, false, "Отменить", false);
         presence = motion ? presence : 1f;
         renderFrame(0);
         if (motion) queueFrame();
@@ -175,7 +177,7 @@ final class NeuralRefreshOverlay extends FrameLayout {
         fromSpawn = spawn;
         scene.freeze();
         enterState(State.ERROR);
-        showStatus(detail, true, "Закрыть");
+        showStatus(detail, true, "Закрыть", true);
         if (motion) queueFrame();
         else {
             presence = quiet = 1f;
@@ -221,12 +223,30 @@ final class NeuralRefreshOverlay extends FrameLayout {
 
     private void showResult() {
         enterState(State.RESULT);
-        showStatus(changed ? "Расписание обновлено" : "Расписание актуально", false, null);
+        showStatus(changed ? "Расписание обновлено" : "Расписание актуально", false, null, true);
         postDelayed(resultTimeout, LiquidMotion.RESULT_HOLD_MS);
     }
 
-    private void showStatus(String text, boolean retryable, String dismissLabel) {
-        message.setText(text);
+    private void showStatus(String text, boolean retryable, String dismissLabel, boolean fade) {
+        TextView previous = messages[shownMessage];
+        TextView current = messages[1 - shownMessage];
+        shownMessage = 1 - shownMessage;
+        previous.animate().cancel();
+        current.animate().cancel();
+        current.setText(text);
+        current.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        previous.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        current.setVisibility(VISIBLE);
+        if (motion && fade) {
+            long duration = ui.duration(LiquidMotion.STATUS_FADE_MS);
+            current.setAlpha(0f);
+            current.animate().alpha(1f).setDuration(duration).setInterpolator(ScheduleUi.EASE).start();
+            previous.animate().alpha(0f).setDuration(duration).setInterpolator(ScheduleUi.EASE)
+                    .withEndAction(() -> previous.setVisibility(GONE)).start();
+        } else {
+            current.setAlpha(1f);
+            previous.setVisibility(GONE);
+        }
         retry.setVisibility(retryable ? VISIBLE : GONE);
         dismiss.setText(dismissLabel);
         dismiss.setVisibility(dismissLabel == null ? INVISIBLE : VISIBLE);
@@ -294,7 +314,7 @@ final class NeuralRefreshOverlay extends FrameLayout {
                 / (float) Math.max(1, pulseMs) : 0f;
         scene.setFrame(time, presence, spawn, collapse, pulse, quiet);
         status.setAlpha(smooth((presence - .12f) / .75f));
-        if (blur != null) blur.update(presence);
+        glassBackdrop.update(presence);
     }
 
     private void queueFrame() {
@@ -313,52 +333,6 @@ final class NeuralRefreshOverlay extends FrameLayout {
         if (getParent() instanceof FrameLayout host) {
             host.removeView(this);
             onClosed.run();
-        }
-    }
-
-    @SuppressLint("UseRequiresApi") // The constructor is gated in onAttachedToWindow.
-    @android.annotation.TargetApi(31)
-    private static final class BackdropBlur {
-        private final View view;
-        private final WindowManager manager;
-        private final Consumer<Boolean> blurAvailability = this::onBlurAvailability;
-        private final RenderEffect[] effects = new RenderEffect[13];
-        private final float radius;
-        private boolean available;
-        private float presence;
-        private int applied;
-
-        BackdropBlur(View view, float radius) {
-            this.view = view;
-            this.radius = radius;
-            Context context = view.getContext();
-            manager = context.getSystemService(WindowManager.class);
-            available = manager.isCrossWindowBlurEnabled();
-            manager.addCrossWindowBlurEnabledListener(context.getMainExecutor(), blurAvailability);
-        }
-
-        private void onBlurAvailability(boolean enabled) {
-            available = enabled;
-            update(presence);
-        }
-
-        void update(float progress) {
-            presence = progress;
-            int level = available
-                    ? Math.round((effects.length - 1) * progress) : 0;
-            if (level == applied) return;
-            applied = level;
-            if (level > 0 && effects[level] == null) {
-                float amount = Math.max(.5f, radius * level / (effects.length - 1));
-                effects[level] = RenderEffect.createBlurEffect(amount, amount, Shader.TileMode.CLAMP);
-            }
-            view.setRenderEffect(effects[level]);
-        }
-
-        void close() {
-            manager.removeCrossWindowBlurEnabledListener(blurAvailability);
-            available = false;
-            update(0f);
         }
     }
 }

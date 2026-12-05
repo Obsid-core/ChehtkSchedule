@@ -20,6 +20,10 @@ public final class ScheduleLessonTest {
         assertEquals(ONLINE, markedSubject.kind);
         assertTrue(markedSubject.hasRoomDetails());
         assertEquals(ONLINE, new ScheduleExtractor.Lesson("2", "", "Лекция дистанционно", "", false).kind);
+        ScheduleExtractor.Lesson abbreviatedRoom = new ScheduleExtractor.Lesson(
+                "7", "13:20 – 14:05", "Русский язык", "Дист.", false);
+        assertEquals(ONLINE, abbreviatedRoom.kind);
+        assertFalse(abbreviatedRoom.hasRoomDetails());
     }
 
     @Test public void separatesLunchFromLessonsAndOtherMergedNotices() {

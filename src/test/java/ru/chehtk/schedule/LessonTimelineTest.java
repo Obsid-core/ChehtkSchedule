@@ -1,8 +1,10 @@
 package ru.chehtk.schedule;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -62,6 +64,20 @@ public final class LessonTimelineTest {
         assertEquals("21/2026", LessonTimeline.defaultGroup(Set.of("12/2025", "22/2026", "21/2026")));
         assertNull(LessonTimeline.defaultGroup(Set.of()));
         assertNull(LessonTimeline.startTime(lesson("нет времени")));
+    }
+
+    @Test public void movesOnlyFinishedTimedBreaksIntoCompletedLessons() {
+        ZonedDateTime end = DATE.atTime(12, 30).atZone(ZONE);
+        LessonTimeline.Entry lunch = new LessonTimeline.Entry(DATE, ZONE,
+                new ScheduleExtractor.Lesson("", "12:10 – 12:30", "Обед", "", true));
+        LessonTimeline.Entry notice = new LessonTimeline.Entry(DATE, ZONE,
+                new ScheduleExtractor.Lesson("", "12:10 – 12:30", "Примечание", "", true));
+        LessonTimeline.Entry untimed = new LessonTimeline.Entry(DATE, ZONE,
+                new ScheduleExtractor.Lesson("", "", "Перерыв", "", true));
+        assertFalse(lunch.finishedBreak(end.minusSeconds(1)));
+        assertTrue(lunch.finishedBreak(end));
+        assertFalse(notice.finishedBreak(end));
+        assertFalse(untimed.finishedBreak(end));
     }
 
     private static ScheduleExtractor.Lesson lesson(String time) {

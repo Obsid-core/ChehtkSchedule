@@ -37,6 +37,24 @@ public final class SchedulePaletteTest {
         }
     }
 
+    @Test public void bentoSemanticTextRemainsReadableOnItsActualSurfaces() {
+        for (SchedulePalette palette : SchedulePalette.values()) {
+            for (boolean dark : new boolean[]{true, false}) {
+                SchedulePalette.Colors colors = palette.colors(dark);
+                for (int semantic : new int[]{Bento.CREDIT, Bento.EXAM, Bento.LAVENDER, Bento.COMPLETED, Bento.MINT}) {
+                    int ink = SchedulePalette.readable(semantic, colors.ink, colors.background, colors.surface, colors.soft);
+                    assertContrast(palette, ink, colors.background, 4.5);
+                    assertContrast(palette, ink, colors.surface, 4.5);
+                    assertContrast(palette, ink, colors.soft, 4.5);
+                }
+            }
+        }
+        SchedulePalette.Colors amoled = SchedulePalette.AMOLED.colors(true);
+        assertEquals(Bento.SURFACE, amoled.surface);
+        assertEquals(Bento.NESTED, amoled.soft);
+        assertEquals(Bento.LAVENDER, amoled.accent);
+    }
+
     @Test public void glassForegroundsRemainReadableOverLightAndDarkContent() {
         for (SchedulePalette palette : SchedulePalette.values()) {
             for (boolean dark : new boolean[]{true, false}) {

@@ -49,7 +49,7 @@ final class NeuralRefreshScene extends View {
                 new int[]{tint(lineColor, .68f), tint(cool.accent, .25f), tint(lineColor, 0f)},
                 new float[]{0f, .43f, 1f}, Shader.TileMode.CLAMP);
         core = orbGradient(lineColor);
-        warningCore = orbGradient(SchedulePalette.mix(ui.muted, ui.warning, .40f));
+        warningCore = orbGradient(SchedulePalette.mix(Bento.CREDIT, ui.warning, .32f));
         rim = new LinearGradient(-.7f, -1f, .6f, 1f,
                 new int[]{tint(highlight, .91f), tint(lineColor, .40f), tint(highlight, .62f)},
                 null, Shader.TileMode.CLAMP);
@@ -67,6 +67,7 @@ final class NeuralRefreshScene extends View {
         frozen = false;
         lastConnectionUpdate = 0f;
         for (Connection connection : connections) connection.alpha = connection.target = 0f;
+        for (Node node : nodes) node.absorption = 1f;
     }
 
     void freeze() {
@@ -118,7 +119,7 @@ final class NeuralRefreshScene extends View {
         createAmbient(width, height);
 
         float area = width / (float) ui.dp(100) * height / ui.dp(100);
-        int count = Math.max(25, Math.min(42, Math.round(
+        int count = Math.max(LiquidMotion.MIN_PARTICLES, Math.min(LiquidMotion.MAX_PARTICLES, Math.round(
                 LiquidMotion.PARTICLE_COUNT * (float) Math.sqrt(area / 29f))));
         radius = ui.dp(LiquidMotion.CONNECTION_RADIUS_DP
                 * Math.max(.80f, Math.min(1.24f, (float) Math.sqrt(area / 29f))));
@@ -147,6 +148,10 @@ final class NeuralRefreshScene extends View {
         }
         connections.sort(Comparator.comparingDouble(connection -> connection.baseDistance));
         reset();
+        if (spawn > 0f) {
+            updateNodes();
+            updateConnections();
+        }
         if (collapse > 0f || quiet > 0f) freeze();
     }
 
@@ -215,8 +220,7 @@ final class NeuralRefreshScene extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         if (glass == null || presence <= 0f) return;
-        float glassOpacity = ui.glassEnabled ? LiquidMotion.GLASS_OPACITY
-                * theme.glassStrength : 1f;
+        float glassOpacity = LiquidMotion.GLASS_OPACITY * theme.glassStrength;
         shade(glass, glassOpacity * presence);
         canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
         shade(ambient, presence);
@@ -229,7 +233,7 @@ final class NeuralRefreshScene extends View {
 
     private void drawNetwork(Canvas canvas) {
         float intensity = presence * LiquidMotion.PARTICLE_OPACITY * (1f - .80f * quiet);
-        paint.setStrokeWidth(Math.max(.75f, density * .68f));
+        paint.setStrokeWidth(Math.max(.75f, density * LiquidMotion.LINE_WIDTH_DP));
         for (int i = 0; i < connections.size(); i++) {
             Connection edge = connections.get(i);
             Node from = nodes[edge.first];
@@ -238,7 +242,7 @@ final class NeuralRefreshScene extends View {
             float alpha = intensity * visibility * edge.opacity(frozen ? frozenAt : sceneTime)
                     * (1f - smooth(collapse));
             if (alpha < .009f) continue;
-            paint.setColor(tint(lineColor, alpha * (ui.dark ? .62f : .79f)));
+            paint.setColor(tint(lineColor, alpha * (ui.dark ? LiquidMotion.DARK_LINE_OPACITY : LiquidMotion.LIGHT_LINE_OPACITY)));
             canvas.drawLine(from.x, from.y, to.x, to.y, paint);
             if (i % 5 == 0 && !frozen) {
                 float position = ((sceneTime + i * 937f) % 5300f) / 1700f;
@@ -253,7 +257,8 @@ final class NeuralRefreshScene extends View {
         for (int i = 0; i < nodes.length - 1; i++) {
             Node node = nodes[i];
             paint.setColor(tint(lineColor, appearance(node) * intensity));
-            canvas.drawCircle(node.x, node.y, density * (1.5f + node.drift * 1.5f) * .50f, paint);
+            canvas.drawCircle(node.x, node.y,
+                    density * lerp(LiquidMotion.MIN_PARTICLE_DP, LiquidMotion.MAX_PARTICLE_DP, node.drift) * .50f, paint);
         }
     }
 
@@ -264,7 +269,8 @@ final class NeuralRefreshScene extends View {
     private void drawOrb(Canvas canvas) {
         float breath = (float) Math.cos(TWO_PI * sceneTime / LiquidMotion.ORB_PULSE_MS);
         float energy = smooth(collapse) * .20f + pulse * .42f;
-        float scale = (1f - breath * .06f * (1f - quiet)) * lerp(.69f, 1f, presence)
+        float breathingScale = lerp(LiquidMotion.ORB_MIN_SCALE, LiquidMotion.ORB_MAX_SCALE, (1f - breath) / 2f);
+        float scale = lerp(breathingScale, 1f, quiet) * lerp(.69f, 1f, presence)
                 * (1f + energy * .29f);
         int save = canvas.save();
         canvas.translate(centerX, centerY);

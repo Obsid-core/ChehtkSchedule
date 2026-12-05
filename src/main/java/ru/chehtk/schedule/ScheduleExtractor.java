@@ -75,7 +75,8 @@ public final class ScheduleExtractor {
             this.room = room;
             this.merged = merged;
             if (merged && "Обед".equalsIgnoreCase(subject)) kind = Kind.LUNCH;
-            else if (!merged && (ONLINE_MARKER.matcher(subject).find() || ONLINE_MARKER.matcher(room).find())) {
+            else if (!merged && (ONLINE_MARKER.matcher(subject).find() || ONLINE_MARKER.matcher(room).find()
+                    || abbreviatedRemoteRoom(room))) {
                 kind = Kind.ONLINE;
             } else {
                 kind = Kind.REGULAR;
@@ -83,7 +84,11 @@ public final class ScheduleExtractor {
         }
 
         boolean hasRoomDetails() {
-            return !room.isEmpty() && !ONLINE_MARKER.matcher(room.trim()).matches();
+            return !room.isEmpty() && !ONLINE_MARKER.matcher(room.trim()).matches() && !abbreviatedRemoteRoom(room);
+        }
+
+        private static boolean abbreviatedRemoteRoom(String room) {
+            return "дист.".equalsIgnoreCase(room.trim());
         }
     }
 

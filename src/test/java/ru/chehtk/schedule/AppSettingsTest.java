@@ -16,7 +16,7 @@ public final class AppSettingsTest {
     @Test public void defaultsMatchNewInstall() {
         AppSettings state = new AppSettings(preferences(new HashMap<>()));
         assertEquals(2, state.mode());
-        assertEquals(SchedulePalette.MIDNIGHT_INDEX, state.palette());
+        assertEquals(SchedulePalette.AMOLED_INDEX, state.palette());
         assertEquals(15, state.reminderMinutes());
         assertEquals(180, state.refreshMinutes());
         assertTrue(state.background());

@@ -5,7 +5,7 @@ enum SchedulePalette {
     LAVENDER("Лаванда", false, 0xfff5f1fa, 0xffffffff, 0xff8b79a8),
     BLUE("Голубая", false, 0xffeff7fc, 0xffffffff, 0xff4d8fb8),
     PEACH("Персик", false, 0xfffff3ed, 0xffffffff, 0xffd98263),
-    AMOLED("AMOLED", true, 0xff000000, 0xff090909, 0xff8ab4f8),
+    AMOLED("AMOLED", true, Bento.BACKGROUND, Bento.SURFACE, Bento.LAVENDER),
     MIDNIGHT("Midnight", true, 0xff0b1020, 0xff151c31, 0xff8ea7ff),
     GRAPHITE("Graphite", true, 0xff111315, 0xff1d2124, 0xffaeb8c2),
     ROSE("Rose", true, 0xff24151d, 0xff34202b, 0xfff3a6c0),
@@ -16,6 +16,7 @@ enum SchedulePalette {
     CYBER("Cyber", true, 0xff080a14, 0xff12162a, 0xffb8ff3d),
     COFFEE("Coffee", true, 0xff1e1511, 0xff2b1e18, 0xffd7a77b);
 
+    static final int AMOLED_INDEX = AMOLED.ordinal();
     static final int MIDNIGHT_INDEX = MIDNIGHT.ordinal();
     private static final SchedulePalette[] ALL = values();
 
@@ -38,6 +39,13 @@ enum SchedulePalette {
     }
 
     Colors colors(boolean dark) {
+        if (this == AMOLED && dark) {
+            return new Colors(Bento.BACKGROUND, Bento.SURFACE, Bento.NESTED, Bento.DIVIDER,
+                    Bento.INK, Bento.MUTED, Bento.LAVENDER, Bento.BACKGROUND, Bento.PRESSED,
+                    Bento.CREDIT, Bento.ERROR, Bento.SURFACE,
+                    new LessonColors(0xff342649, Bento.LAVENDER, Bento.INK),
+                    new LessonColors(0xff293a30, Bento.MINT, Bento.INK));
+        }
         int base = dark ? 0xff11131a : 0xffffffff;
         int background = nativeDark == dark ? this.background : mix(base, accent, dark ? .12f : .07f);
         int surface = nativeDark == dark ? this.surface : mix(base, accent, dark ? .17f : .025f);
@@ -59,7 +67,7 @@ enum SchedulePalette {
                 ink, muted, foreground, onAccent, tint, warning, error, glassSurface, onlineLesson, lunch);
     }
 
-    private static int readable(int preferred, int ink, int... backgrounds) {
+    static int readable(int preferred, int ink, int... backgrounds) {
         for (int step = 0; step < 20; step++) {
             int color = mix(preferred, ink, step / 20f);
             boolean readable = true;

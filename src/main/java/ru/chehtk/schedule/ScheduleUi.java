@@ -1,61 +1,33 @@
 package ru.chehtk.schedule;
 
 import android.animation.ValueAnimator;
-import android.annotation.TargetApi;
-import android.app.AlertDialog;
-import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
-import android.content.res.Configuration;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.LinearGradient;
-import android.graphics.Matrix;
-import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.RenderEffect;
-import android.graphics.RenderNode;
-import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
-import android.renderscript.Allocation;
-import android.renderscript.Element;
-import android.renderscript.RenderScript;
-import android.renderscript.ScriptIntrinsicBlur;
-import android.text.TextUtils;
 import android.util.TypedValue;
-import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewOutlineProvider;
-import android.view.ViewTreeObserver;
-import android.view.Window;
-import android.view.WindowManager;
 import android.view.animation.PathInterpolator;
-import android.widget.FrameLayout;
-import android.widget.ImageView;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.Arrays;
-import java.util.function.Consumer;
 
 final class ScheduleUi {
-    static final String[] MODES = {"Системная", "Светлая", "Тёмная"};
+    static final String[] MODES = {"Светлая", "Тёмная"};
     static final String[] PALETTES = Arrays.stream(SchedulePalette.values())
             .map(palette -> palette.label).toArray(String[]::new);
     static final int[] SWATCHES = Arrays.stream(SchedulePalette.values())
             .mapToInt(palette -> palette.accent).toArray();
-    static final int MIDNIGHT = SchedulePalette.MIDNIGHT_INDEX;
-    static final PathInterpolator EASE = new PathInterpolator(.2f, .8f, .2f, 1f);
-    private static final int GLASS_RADIUS_DP = 24;
-    private static final int BLUR_RADIUS_DP = 48;
+    static final PathInterpolator EASE = new PathInterpolator(.22f, .75f, .22f, 1f);
 
     final Context context;
     final boolean dark;
@@ -76,7 +48,7 @@ final class ScheduleUi {
     final int warning;
     final int error;
     final int glassSurface;
-    final boolean stackedTable;
+    final int completed, breakInk, credit, exam;
 
     ScheduleUi(Context context, int mode, int palette, int textSizePercent, boolean compact,
                int animationPercent, boolean glassEnabled) {
@@ -85,8 +57,7 @@ final class ScheduleUi {
         this.glassEnabled = glassEnabled;
         this.textSizePercent = textSizePercent;
         this.animationPercent = animationPercent;
-        int night = context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        dark = mode == 2 || (mode == 0 && night == Configuration.UI_MODE_NIGHT_YES);
+        dark = mode != 1;
         SchedulePalette.Colors colors = SchedulePalette.at(palette).colors(dark);
         background = colors.background;
         surface = colors.surface;
@@ -102,12 +73,10 @@ final class ScheduleUi {
         warning = colors.warning;
         error = colors.error;
         glassSurface = colors.glassSurface;
-        int numberColumnWidth = Math.max(dp(26), textWidth("№", 13, true) + dp(6));
-        int timeColumnWidth = Math.max(dp(57), textWidth("00:00 –", 12, false) + dp(4));
-        int roomColumnWidth = Math.max(dp(52), textWidth("000/000", 12, false) + dp(4));
-        int subjectWidth = Math.max(dp(85), textWidth("Предмет", 14, true) + dp(18));
-        int tableWidth = numberColumnWidth + timeColumnWidth + roomColumnWidth + subjectWidth + dp(42);
-        stackedTable = dp(context.getResources().getConfiguration().screenWidthDp) < tableWidth;
+        completed = SchedulePalette.readable(Bento.COMPLETED, ink, surface, soft);
+        breakInk = SchedulePalette.readable(Bento.MINT, ink, background, surface);
+        credit = SchedulePalette.readable(Bento.CREDIT, ink, soft);
+        exam = SchedulePalette.readable(Bento.EXAM, ink, soft);
     }
 
     int dp(float value) {
@@ -122,22 +91,21 @@ final class ScheduleUi {
         return text(text, size, color, bold, Typeface.DEFAULT);
     }
 
-    TextView mono(CharSequence text, float size, int color, boolean bold) {
-        return text(text, size, color, bold, Typeface.MONOSPACE);
-    }
-
     private TextView text(CharSequence text, float size, int color, boolean bold, Typeface family) {
         TextView view = new TextView(context);
         view.setText(text);
         view.setTextSize(size * textSizePercent / 100f);
         view.setTextColor(color);
         view.setIncludeFontPadding(false);
-        view.setTypeface(family, bold ? Typeface.BOLD : Typeface.NORMAL);
+        view.setTypeface(bold ? Typeface.create(family == Typeface.MONOSPACE ? "monospace" : "sans-serif-medium",
+                Typeface.NORMAL) : family);
+        float line = size >= 48 ? 56 : size >= 32 ? 40 : size >= 24 ? 32 : size >= 20 ? 28
+                : size >= 16 ? 24 : size >= 13 ? 20 : 16;
+        int linePx = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+                line * textSizePercent / 100f, context.getResources().getDisplayMetrics()));
+        if (Build.VERSION.SDK_INT >= 28) view.setLineHeight(linePx);
+        else view.setLineSpacing(linePx - view.getPaint().getFontSpacing(), 1f);
         return view;
-    }
-
-    private int textWidth(String text, float size, boolean bold) {
-        return (int) Math.ceil(mono(text, size, ink, bold).getPaint().measureText(text));
     }
 
     TextView button(CharSequence label, boolean filled, Runnable action) {
@@ -145,7 +113,7 @@ final class ScheduleUi {
         button.setGravity(Gravity.CENTER);
         button.setMinHeight(dp(48));
         button.setPadding(dp(13), spacing(7), dp(13), spacing(7));
-        button.setBackground(clickable(filled ? accent : surface, 16, filled ? 0 : stroke));
+        button.setBackground(clickable(filled ? accent : surface, Bento.RADIUS, 0));
         button.setFocusable(true);
         button.setOnClickListener(v -> action.run());
         return button;
@@ -163,13 +131,15 @@ final class ScheduleUi {
         int impact = fill == accent ? onAccent : accent;
         if (!animationsEnabled()) {
             StateListDrawable states = new StateListDrawable();
-            int pressed = mix(fill, impact, dark ? .19f : .12f);
+            int pressed = fill == surface && surface == Bento.SURFACE ? Bento.PRESSED
+                    : fill == Color.TRANSPARENT ? withAlpha(ink, 28)
+                    : mix(fill, fill == accent ? onAccent : ink, dark ? .09f : .07f);
             states.addState(new int[]{android.R.attr.state_pressed}, rounded(pressed, radius, border));
             states.addState(new int[]{android.R.attr.state_focused}, rounded(fill, radius, impact));
             states.addState(new int[0], rounded(fill, radius, border));
             return states;
         }
-        int ripple = withAlpha(impact, dark ? 66 : 42);
+        int ripple = withAlpha(fill == accent ? onAccent : ink, dark ? 26 : 20);
         return new RippleDrawable(ColorStateList.valueOf(ripple), rounded(fill, radius, border),
                 rounded(Color.WHITE, radius, 0));
     }
@@ -187,13 +157,11 @@ final class ScheduleUi {
         ORIGINAL(220, 0, 0, 1f, .45f),
         DATE(210, 0, 4, 1f, .38f),
         GROUP(165, 0, 0, 1f, .45f),
-        LOADING(150, 0, 0, 1f, .55f),
         CONTENT(190, 0, 0, 1f, .68f),
-        CARD(200, 0, 5, 1f, .58f),
+        CARD(Bento.TRANSITION, 0, Bento.M, 1f, 0f),
         STATUS(165, 0, 0, 1f, .6f),
         DELETE(175, 0, -4, .99f, .76f),
-        TOGGLE(145, 0, 0, 1f, .86f),
-        POPUP(195, 0, 6, 1f, .7f);
+        TOGGLE(145, 0, 0, 1f, .86f);
 
         final int millis, x, y;
         final float scale, alpha;
@@ -242,145 +210,26 @@ final class ScheduleUi {
                 .setStartDelay(duration(delay)).setDuration(duration).setInterpolator(EASE).start();
     }
 
-    Context dialogContext(int theme) {
-        ContextThemeWrapper wrapper = new ContextThemeWrapper(context, theme);
-        if (textSizePercent != 100) {
-            Configuration override = new Configuration();
-            override.fontScale = context.getResources().getConfiguration().fontScale * textSizePercent / 100f;
-            wrapper.applyOverrideConfiguration(override);
-        }
-        return wrapper;
-    }
-
-    void showDialog(Dialog dialog) {
-        Window window = dialog.getWindow();
-        if (window != null) window.setWindowAnimations(0);
-        dialog.show();
-        styleDialog(dialog);
-    }
-
-    View blurBehindDialog(FrameLayout root, View backdrop) {
-        if (Build.VERSION.SDK_INT >= 31) {
-            int radius = dp(16);
-            backdrop.setRenderEffect(RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP));
-            return null;
-        }
-        if (backdrop.getWidth() == 0 || backdrop.getHeight() == 0) return null;
-        Bitmap blurred = blurSnapshot(backdrop);
-        if (blurred == null) return null;
-        ImageView layer = new ImageView(context);
-        layer.setScaleType(ImageView.ScaleType.FIT_XY);
-        layer.setImageBitmap(blurred);
-        layer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        root.addView(layer, new FrameLayout.LayoutParams(-1, -1));
-        return layer;
-    }
-
-    void clearDialogBlur(View backdrop) {
-        if (Build.VERSION.SDK_INT >= 31) backdrop.setRenderEffect(null);
-    }
-
-    @SuppressWarnings("deprecation") // Android 8–11 lack RenderEffect.
-    private Bitmap blurSnapshot(View backdrop) {
-        float sample = Math.max(4, dp(4));
-        int width = Math.max(1, Math.round(backdrop.getWidth() / sample));
-        int height = Math.max(1, Math.round(backdrop.getHeight() / sample));
-        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmap);
-        canvas.scale((float) width / backdrop.getWidth(), (float) height / backdrop.getHeight());
-        backdrop.draw(canvas);
-
-        RenderScript script = null;
-        try {
-            script = RenderScript.createMultiContext(context, RenderScript.ContextType.NORMAL,
-                    RenderScript.CREATE_FLAG_NONE, context.getApplicationInfo().targetSdkVersion);
-            Allocation input = Allocation.createFromBitmap(script, bitmap);
-            Allocation output = Allocation.createTyped(script, input.getType());
-            ScriptIntrinsicBlur blur = ScriptIntrinsicBlur.create(script, Element.U8_4(script));
-            blur.setRadius(4f);
-            blur.setInput(input);
-            blur.forEach(output);
-            output.copyTo(bitmap);
-            return bitmap;
-        } catch (RuntimeException unavailable) {
-            bitmap.recycle();
-            return null;
-        } finally {
-            if (script != null) script.destroy();
-        }
-    }
-
-    void styleDialog(Dialog dialog) {
-        Window window = dialog.getWindow();
-        if (window == null) return;
-        window.setBackgroundDrawable(rounded(surface, GLASS_RADIUS_DP, stroke));
-        window.setDimAmount(.38f);
-        if (glassEnabled && Build.VERSION.SDK_INT >= 31) {
-            styleBlurredWindow(window);
-        }
-        if (dialog instanceof AlertDialog alert) {
-            for (int id : new int[]{AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE,
-                    AlertDialog.BUTTON_NEUTRAL}) {
-                TextView button = alert.getButton(id);
-                if (button != null) {
-                    button.setTextColor(accent);
-                    button.setMinHeight(dp(48));
-                }
-            }
-        }
-        View panel = window.getDecorView().findViewById(android.R.id.content);
-        if (panel != null) animate(panel, Motion.POPUP);
-    }
-
-    @TargetApi(31)
-    private void styleBlurredWindow(Window window) {
-        WindowManager manager = context.getSystemService(WindowManager.class);
-        if (manager == null) return;
-        Consumer<Boolean> onBlurChanged = enabled -> {
-            window.setBackgroundBlurRadius(enabled ? dp(BLUR_RADIUS_DP) : 0);
-            window.setBackgroundDrawable(rounded(enabled ? withAlpha(surface, 182) : surface,
-                    GLASS_RADIUS_DP, stroke));
-            window.setDimAmount(enabled ? .48f : .38f);
-        };
-        View decor = window.getDecorView();
-        decor.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override public void onViewAttachedToWindow(View view) {
-                manager.addCrossWindowBlurEnabledListener(context.getMainExecutor(), onBlurChanged);
-            }
-
-            @Override public void onViewDetachedFromWindow(View view) {
-                manager.removeCrossWindowBlurEnabledListener(onBlurChanged);
-            }
-        });
-        if (decor.isAttachedToWindow()) {
-            manager.addCrossWindowBlurEnabledListener(context.getMainExecutor(), onBlurChanged);
-        }
-    }
-
     static final class Icon extends View {
         static final int CALENDAR = 0, ARCHIVE = 1, SETTINGS = 2, REFRESH = 3,
-                LEFT = 4, RIGHT = 5, CHECK = 6, DOWN = 7;
+                LEFT = 4, RIGHT = 5, CHECK = 6, DOWN = 7, DOCUMENT = 8, CLOCK = 9,
+                MORE = 10, BREAK = 11, ROOM = 12, INFO = 13, BELL = 14, CLOSE = 15;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final int type;
         private final int iconSize;
-        private int color;
+        private final int color;
 
         Icon(ScheduleUi ui, int type, int color) {
             super(ui.context);
             this.type = type;
             this.color = color;
-            iconSize = ui.dp(22);
+            iconSize = ui.dp(24);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(1.7f);
             paint.setStrokeJoin(Paint.Join.ROUND);
             paint.setStrokeCap(Paint.Cap.ROUND);
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        }
-
-        void color(int value) {
-            color = value;
-            invalidate();
         }
 
         @Override protected void onDraw(Canvas canvas) {
@@ -433,6 +282,42 @@ final class ScheduleUi {
                 case DOWN:
                     path(canvas, 6, 9.5f, 12, 15.5f, 18, 9.5f);
                     break;
+                case DOCUMENT:
+                    path(canvas, 6, 3, 14, 3, 19, 8, 19, 21, 6, 21, 6, 3);
+                    path(canvas, 14, 3, 14, 8, 19, 8);
+                    canvas.drawLine(9, 13, 16, 13, paint);
+                    canvas.drawLine(9, 17, 16, 17, paint);
+                    break;
+                case CLOCK:
+                    canvas.drawCircle(12, 12, 9, paint);
+                    path(canvas, 12, 7, 12, 12, 16, 14);
+                    break;
+                case MORE:
+                    for (int x = 5; x <= 19; x += 7) canvas.drawCircle(x, 12, .8f, paint);
+                    break;
+                case BREAK:
+                    path(canvas, 4, 7, 4, 12, 7, 15, 13, 15, 16, 12, 16, 7, 4, 7);
+                    canvas.drawArc(13, 7, 21, 13, -90, 180, false, paint);
+                    canvas.drawLine(3, 19, 20, 19, paint);
+                    break;
+                case ROOM:
+                    canvas.drawRoundRect(4, 5, 20, 17, 2, 2, paint);
+                    canvas.drawLine(9, 21, 15, 21, paint);
+                    canvas.drawLine(12, 17, 12, 21, paint);
+                    break;
+                case INFO:
+                    canvas.drawCircle(12, 12, 9, paint);
+                    canvas.drawCircle(12, 8, .35f, paint);
+                    canvas.drawLine(12, 11, 12, 16, paint);
+                    break;
+                case CLOSE:
+                    canvas.drawLine(6, 6, 18, 18, paint);
+                    canvas.drawLine(18, 6, 6, 18, paint);
+                    break;
+                case BELL:
+                    path(canvas, 5, 16, 7, 13, 7, 9, 9, 6, 15, 6, 17, 9, 17, 13, 19, 16, 5, 16);
+                    canvas.drawLine(10, 20, 14, 20, paint);
+                    break;
                 default:
                     break;
             }
@@ -446,320 +331,6 @@ final class ScheduleUi {
                 path.lineTo(coordinates[i], coordinates[i + 1]);
             }
             canvas.drawPath(path, paint);
-        }
-    }
-
-    static final class GlassNavigation extends FrameLayout {
-        interface OnSelect { void select(int tab); }
-
-        private static final String[] TABS = {"Расписание", "Архив", "Настройки"};
-        private final ScheduleUi ui;
-        private final Paint glass = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Matrix shineMatrix = new Matrix();
-        private final Path panelClip = new Path();
-        private final Path lensClip = new Path();
-        private final Icon[] icons = new Icon[TABS.length];
-        private final TextView[] labels = new TextView[TABS.length];
-        private final LinearLayout[] buttons = new LinearLayout[TABS.length];
-        private int selected;
-        private float position;
-        private float sheen = 1;
-        private ValueAnimator animator;
-        private Shader panelEdge;
-        private Shader glassFill;
-        private Shader glassEdge;
-        private float segment;
-        private float normalWidth;
-        private float capsuleHeight;
-        private View backdrop;
-        private BackdropBlur blur;
-        private boolean backdropDirty = true;
-        private boolean backdropFrozen;
-        private final ViewTreeObserver.OnScrollChangedListener onBackdropScroll = this::invalidateBackdrop;
-        private final ViewTreeObserver.OnGlobalLayoutListener onBackdropLayout = this::invalidateBackdrop;
-
-        GlassNavigation(ScheduleUi ui, int selected, OnSelect action) {
-            super(ui.context);
-            this.ui = ui;
-            this.selected = selected;
-            position = selected;
-            setWillNotDraw(false);
-            setOutlineProvider(new ViewOutlineProvider() {
-                @Override public void getOutline(View view, Outline outline) {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), ui.dp(GLASS_RADIUS_DP));
-                    outline.setAlpha(.8f);
-                }
-            });
-            setElevation(ui.dp(ui.glassEnabled ? 8 : 3));
-            LinearLayout row = new LinearLayout(ui.context);
-            row.setMinimumHeight(ui.dp(65));
-            row.setPadding(ui.dp(5), ui.dp(7), ui.dp(5), ui.dp(7));
-            addView(row, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
-            for (int i = 0; i < TABS.length; i++) {
-                int tab = i;
-                LinearLayout button = new LinearLayout(ui.context);
-                button.setOrientation(LinearLayout.VERTICAL);
-                button.setGravity(Gravity.CENTER);
-                button.setFocusable(true);
-                button.setMinimumHeight(ui.dp(48));
-                button.setContentDescription(TABS[i]);
-                button.setOnClickListener(v -> action.select(tab));
-                StateListDrawable focus = new StateListDrawable();
-                focus.addState(new int[]{android.R.attr.state_focused},
-                        ui.rounded(Color.TRANSPARENT, 18, ui.accent));
-                button.setBackground(focus);
-                buttons[i] = button;
-                Icon icon = new Icon(ui, i, ui.muted);
-                icons[i] = icon;
-                button.addView(icon, new LinearLayout.LayoutParams(ui.dp(28), ui.dp(27)));
-                TextView label = ui.text(TABS[i], 11, ui.muted, true);
-                label.setGravity(Gravity.CENTER);
-                label.setMaxLines(1);
-                label.setEllipsize(TextUtils.TruncateAt.END);
-                label.setPadding(ui.dp(7), 0, ui.dp(7), 0);
-                int labelSize = Math.round(11 * ui.textSizePercent / 100f);
-                label.setAutoSizeTextTypeUniformWithConfiguration(8, Math.max(9, labelSize), 1,
-                        TypedValue.COMPLEX_UNIT_SP);
-                label.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-                labels[i] = label;
-                button.addView(label, new LinearLayout.LayoutParams(-1, -2));
-                row.addView(button, new LinearLayout.LayoutParams(0, -1, 1));
-            }
-            updateButtons();
-        }
-
-        void select(int tab) {
-            if (selected == tab) return;
-            selected = tab;
-            updateButtons();
-            if (animator != null) animator.cancel();
-            long duration = ui.duration(285);
-            if (duration == 0) {
-                position = tab;
-                sheen = 1;
-                setElevation(ui.dp(ui.glassEnabled ? 8 : 3));
-                invalidate();
-                return;
-            }
-            TextView label = labels[tab];
-            label.setAlpha(0f);
-            label.setTranslationY(ui.dp(3));
-            label.animate().alpha(1f).translationY(0f).setDuration(ui.duration(190))
-                    .setInterpolator(EASE).start();
-            float from = position;
-            animator = ValueAnimator.ofFloat(0f, 1f);
-            animator.setDuration(duration);
-            animator.setInterpolator(EASE);
-            animator.addUpdateListener(value -> {
-                sheen = (float) value.getAnimatedValue();
-                position = from + (tab - from) * sheen;
-                if (ui.glassEnabled) setElevation(ui.dp(8f + 3f * lensStrength()));
-                invalidate();
-            });
-            animator.start();
-        }
-
-        private void updateButtons() {
-            for (int i = 0; i < buttons.length; i++) {
-                boolean active = i == selected;
-                buttons[i].setSelected(active);
-                icons[i].color(active ? mix(ui.accent, ui.ink, .24f) : ui.ink);
-                TextView label = labels[i];
-                label.animate().cancel();
-                label.setAlpha(1f);
-                label.setTranslationY(0f);
-                label.setTextColor(ui.ink);
-                label.setVisibility(active ? View.VISIBLE : View.INVISIBLE);
-            }
-        }
-
-        void setBackdrop(View target) {
-            backdrop = target;
-            invalidateBackdrop();
-        }
-
-        void invalidateBackdrop() {
-            if (!ui.glassEnabled || Build.VERSION.SDK_INT < 31) return;
-            backdropDirty = true;
-            invalidate();
-        }
-
-        void setBackdropFrozen(boolean frozen) {
-            if (backdropFrozen == frozen) return;
-            backdropFrozen = frozen;
-            if (!frozen) invalidateBackdrop();
-        }
-
-        @Override protected void onAttachedToWindow() {
-            super.onAttachedToWindow();
-            if (ui.glassEnabled && Build.VERSION.SDK_INT >= 31) {
-                ViewTreeObserver observer = getViewTreeObserver();
-                observer.addOnScrollChangedListener(onBackdropScroll);
-                observer.addOnGlobalLayoutListener(onBackdropLayout);
-                backdropDirty = true;
-            }
-        }
-
-        @Override protected void onDetachedFromWindow() {
-            if (animator != null) animator.cancel();
-            position = selected;
-            sheen = 1;
-            if (ui.glassEnabled && Build.VERSION.SDK_INT >= 31) {
-                ViewTreeObserver observer = getViewTreeObserver();
-                if (observer.isAlive()) {
-                    observer.removeOnScrollChangedListener(onBackdropScroll);
-                    observer.removeOnGlobalLayoutListener(onBackdropLayout);
-                }
-                blur = null;
-            }
-            super.onDetachedFromWindow();
-        }
-
-        @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
-            super.onSizeChanged(width, height, oldWidth, oldHeight);
-            if (width <= 0 || height <= 0) return;
-            segment = (width - 2f * ui.dp(5)) / TABS.length;
-            normalWidth = Math.max(1f, segment - ui.dp(10));
-            capsuleHeight = Math.max(1f, height - 2f * ui.dp(7));
-            float radius = ui.dp(GLASS_RADIUS_DP);
-            panelClip.rewind();
-            panelClip.addRoundRect(0, 0, width, height, radius, radius, Path.Direction.CW);
-            panelEdge = new LinearGradient(0, 0, width, height,
-                    withAlpha(Color.WHITE, ui.dark ? 82 : 235), withAlpha(ui.accent, ui.dark ? 80 : 62),
-                    Shader.TileMode.CLAMP);
-            int reflection = mix(ui.tint, Color.WHITE, ui.dark ? .07f : .6f);
-            glassFill = new LinearGradient(0, 0, normalWidth, capsuleHeight,
-                    new int[]{withAlpha(reflection, 237), withAlpha(ui.tint, 216),
-                            withAlpha(mix(ui.tint, ui.accent, .10f), 231)},
-                    new float[]{0f, .52f, 1f}, Shader.TileMode.CLAMP);
-            glassEdge = new LinearGradient(0, 0, normalWidth, capsuleHeight,
-                    withAlpha(Color.WHITE, ui.dark ? 104 : 233), withAlpha(ui.accent, 92),
-                    Shader.TileMode.CLAMP);
-            backdropDirty = true;
-        }
-
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            if (panelEdge == null) return;
-            boolean blurred = drawBackdrop(canvas);
-            glass.setShader(null);
-            glass.setStyle(Paint.Style.FILL);
-            glass.setColor(blurred ? withAlpha(ui.glassSurface, 128) : ui.surface);
-            canvas.drawPath(panelClip, glass);
-            glass.setStyle(Paint.Style.STROKE);
-            glass.setStrokeWidth(Math.max(1, ui.dp(1)));
-            glass.setColor(ui.stroke);
-            if (ui.glassEnabled) glass.setShader(panelEdge);
-            canvas.save();
-            canvas.clipPath(panelClip);
-            canvas.drawPath(panelClip, glass);
-            canvas.restore();
-            glass.setShader(null);
-
-            float stretch = ui.glassEnabled ? lensStrength() * ui.dp(6) : 0f;
-            float logicalPosition = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? TABS.length - 1 - position : position;
-            float left = 2f * ui.dp(5) + segment * logicalPosition - stretch;
-            float top = ui.dp(7);
-            float width = normalWidth + 2f * stretch;
-            float radius = Math.min(ui.dp(20), capsuleHeight / 2f);
-            if (blurred && stretch > 0 && !backdropFrozen) {
-                drawRefractedBackdrop(canvas, left, top, width, radius, stretch);
-            }
-            shineMatrix.setScale(width / normalWidth, 1);
-            shineMatrix.postTranslate(ui.dp(4) * lensStrength(), 0);
-            glassFill.setLocalMatrix(shineMatrix);
-            glassEdge.setLocalMatrix(shineMatrix);
-            canvas.save();
-            canvas.translate(left, top);
-            glass.setStyle(Paint.Style.FILL);
-            glass.setColor(ui.tint);
-            if (ui.glassEnabled) glass.setShader(glassFill);
-            canvas.drawRoundRect(0, 0, width, capsuleHeight, radius, radius, glass);
-            glass.setStyle(Paint.Style.STROKE);
-            glass.setStrokeWidth(ui.dp(1));
-            glass.setColor(ui.stroke);
-            if (ui.glassEnabled) glass.setShader(glassEdge);
-            canvas.drawRoundRect(0, 0, width, capsuleHeight, radius, radius, glass);
-            glass.setShader(null);
-            canvas.restore();
-        }
-
-        private float lensStrength() {
-            return (float) Math.sin(sheen * Math.PI);
-        }
-
-        private boolean drawBackdrop(Canvas canvas) {
-            if (!ui.glassEnabled || Build.VERSION.SDK_INT < 31 || !canvas.isHardwareAccelerated()
-                    || backdrop == null || !backdrop.isLaidOut()) {
-                return false;
-            }
-            if (backdropFrozen && blur == null) return false;
-            if (blur == null) blur = new BackdropBlur(ui.dp(BLUR_RADIUS_DP));
-            if (backdropDirty && !backdropFrozen) {
-                blur.capture(backdrop, this, ui.background);
-                backdropDirty = false;
-            }
-            canvas.save();
-            canvas.clipPath(panelClip);
-            blur.draw(canvas);
-            canvas.restore();
-            return true;
-        }
-
-        @TargetApi(31)
-        private void drawRefractedBackdrop(Canvas canvas, float left, float top, float width,
-                                          float radius, float stretch) {
-            lensClip.rewind();
-            lensClip.addRoundRect(left, top, left + width, top + capsuleHeight,
-                    radius, radius, Path.Direction.CW);
-            canvas.save();
-            canvas.clipPath(panelClip);
-            canvas.clipPath(lensClip);
-            float lensScale = 1f + stretch / Math.max(1, width);
-            canvas.scale(lensScale, lensScale, left + width / 2f, top + capsuleHeight / 2f);
-            blur.draw(canvas);
-            canvas.restore();
-        }
-    }
-
-    @TargetApi(31)
-    private static final class BackdropBlur {
-        private static final float SAMPLE_SCALE = .5f;
-        private final RenderNode display = new RenderNode("Schedule navigation backdrop");
-        private final int radius;
-        private final int[] sourcePosition = new int[2];
-        private final int[] panelPosition = new int[2];
-
-        BackdropBlur(int radius) {
-            this.radius = radius;
-            float sampledRadius = radius * SAMPLE_SCALE;
-            display.setRenderEffect(RenderEffect.createBlurEffect(sampledRadius, sampledRadius, Shader.TileMode.CLAMP));
-        }
-
-        void capture(View source, View panel, int background) {
-            source.getLocationInWindow(sourcePosition);
-            panel.getLocationInWindow(panelPosition);
-            int width = Math.round((panel.getWidth() + radius * 2) * SAMPLE_SCALE);
-            int height = Math.round((panel.getHeight() + radius * 2) * SAMPLE_SCALE);
-            display.setPosition(0, 0, width, height);
-            Canvas recording = display.beginRecording();
-            try {
-                recording.drawColor(background);
-                recording.scale(SAMPLE_SCALE, SAMPLE_SCALE);
-                recording.translate(sourcePosition[0] - panelPosition[0] + radius,
-                        sourcePosition[1] - panelPosition[1] + radius);
-                source.draw(recording);
-            } finally {
-                display.endRecording();
-            }
-        }
-
-        void draw(Canvas canvas) {
-            canvas.save();
-            canvas.translate(-radius, -radius);
-            canvas.scale(1 / SAMPLE_SCALE, 1 / SAMPLE_SCALE);
-            canvas.drawRenderNode(display);
-            canvas.restore();
         }
     }
 }
